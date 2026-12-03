@@ -88,6 +88,7 @@ from musubi_tuner.training.sampling_prompts import load_prompts
 from musubi_tuner.training.trainer_base import DiTOutput, NetworkTrainer, wandb_tracker_and_module
 from musubi_tuner.utils.device_utils import clean_memory_on_device, synchronize_device
 from musubi_tuner.utils import model_utils
+from musubi_tuner.modules.tp_utils import init_tp
 
 logger = logging.getLogger(__name__)
 
@@ -846,6 +847,8 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                     "MiniMax-H3 --base_weights with --h3_guidance_loss_scale: a de-distillation training adapter"
                     " already leaves the guided space, and its authors advise against combining it with the guidance loss"
                 )
+        if args.tp_size not in {1, 2}:
+            raise ValueError(f"MiniMax-H3 --tp_size must be 1 or 2, got {args.tp_size}")
 
     def convert_weight_keys(self, weights_sd: dict[str, torch.Tensor], network_module):
         # --base_weights: the de-distillation training adapters are published in the Diffusers key format
@@ -1191,6 +1194,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         loading_device: str,
         dit_weight_dtype: torch.dtype | None,
     ):
+        init_tp(args.tp_size)
         if dit_weight_dtype not in {None, torch.bfloat16}:
             raise ValueError("MiniMax-H3 transformer weights must stay BF16")
         # BF16 source + --convrot_int8: --base_weights are merged into the BF16 weights during the
@@ -1897,6 +1901,13 @@ def minimax_h3_setup_parser(parser: argparse.ArgumentParser) -> argparse.Argumen
         "continuous). Cuts the AdaLN weights from ~26 GB to a few MB with near-identical outputs. Published pruned "
         "checkpoints are already pruned and do not need this flag; pre-quantized ConvRot INT8 checkpoints are "
         "rejected. Combines with --convrot_int8 to reproduce the published pruned INT8 scope from a full BF16 file.",
+    )
+    parser.add_argument(
+        "--tp_size",
+        type=int,
+        default=1,
+        choices=[1, 2],
+        help="Tensor parallelism size across GPUs (1 = disabled, 2 = 2-GPU TP).",
     )
     return parser
 
