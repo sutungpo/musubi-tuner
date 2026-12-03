@@ -30,6 +30,7 @@ from pathlib import Path
 import torch
 import torch.nn.functional as F
 from torch import nn
+import torch.distributed as dist
 
 from musubi_tuner.minimax_h3.checkpoint import (
     load_safetensors_metadata,
