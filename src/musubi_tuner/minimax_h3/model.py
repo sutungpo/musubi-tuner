@@ -352,7 +352,7 @@ def build_tp_slice_hooks(tp_size: int, tp_rank: int) -> WeightTransformHooks | N
     """Streaming weight slicing hook for TP-sharded ``DiTBlock`` linears.
 
     ``token_refiner.blocks.*``, ``adaln_proj.*``, norms, ``final_layer.*``,
-    ``*.comfy_quant``, and row-parallel ``.weight_scale`` tensors stay replicated.
+    ``*.comfy_quant``, and row-parallel scale tensors stay replicated.
     """
     if tp_size <= 0:
         raise ValueError(f"MiniMax-H3 tp_size must be positive, got {tp_size}")
@@ -369,11 +369,12 @@ def build_tp_slice_hooks(tp_size: int, tp_rank: int) -> WeightTransformHooks | N
 
         submodule = f"{parts[2]}.{parts[3]}"
         suffix = parts[4]
+        is_scale = suffix in {"weight_scale", "scale_weight"}
 
-        if submodule == "attn.qkv_proj" and suffix in {"weight", "weight_scale"}:
+        if submodule == "attn.qkv_proj" and (suffix == "weight" or is_scale):
             if tensor is None:
                 return [key], None
-            if suffix == "weight_scale" and tensor.numel() == 1:
+            if is_scale and tensor.numel() == 1:
                 return None, None
             if tensor.shape[0] % (3 * tp_size) != 0:
                 raise ValueError(
@@ -382,10 +383,10 @@ def build_tp_slice_hooks(tp_size: int, tp_rank: int) -> WeightTransformHooks | N
             sliced = tensor.reshape(3, tp_size, -1, *tensor.shape[1:])[:, tp_rank].reshape(-1, *tensor.shape[1:])
             return [key], [sliced.clone(memory_format=torch.contiguous_format)]
 
-        if submodule == "mlp.fc1" and suffix in {"weight", "weight_scale"}:
+        if submodule == "mlp.fc1" and (suffix == "weight" or is_scale):
             if tensor is None:
                 return [key], None
-            if suffix == "weight_scale" and tensor.numel() == 1:
+            if is_scale and tensor.numel() == 1:
                 return None, None
             if tensor.shape[0] % (2 * tp_size) != 0:
                 raise ValueError(
@@ -417,7 +418,7 @@ def _compose_weight_transform_hooks(*hooks: WeightTransformHooks | None) -> Weig
     if len(active) == 1:
         return active[0]
     for hook in active:
-        if hook.rename_hook is not None or hook.concat_hook is not None:
+        if hook.concat_hook is not None:
             raise ValueError("Composing WeightTransformHooks only supports split_hook")
 
     def split_hook(key: str, tensor: torch.Tensor | None):
