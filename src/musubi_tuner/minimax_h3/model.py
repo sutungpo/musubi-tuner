@@ -1460,6 +1460,13 @@ def load_h3_transformer(
             )
     tp_hooks = build_tp_slice_hooks(resolved_tp_size, resolved_tp_rank)
     weight_transform_hooks = _compose_weight_transform_hooks(prune_hooks, tp_hooks)
+    if lora_weights is not None and resolved_tp_size > 1:
+        from musubi_tuner.networks.lora_minimax_h3 import slice_tp_lora_state_dict
+
+        lora_weights = [
+            slice_tp_lora_state_dict(sd, tp_size=resolved_tp_size, tp_rank=resolved_tp_rank, config=config)
+            for sd in lora_weights
+        ]
     if use_convrot_int8:
         device = torch.device(device)
         return _load_h3_transformer_convrot_int8(
