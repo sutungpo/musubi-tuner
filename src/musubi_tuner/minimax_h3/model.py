@@ -52,7 +52,14 @@ from musubi_tuner.modules.convrot_int8_utils import canonicalize_convrot_int8_ke
 from musubi_tuner.modules.custom_offloading_utils import BlockSwapConfig, create_offloader
 from musubi_tuner.utils.model_utils import create_cpu_offloading_wrapper
 from musubi_tuner.utils.safetensors_utils import MemoryEfficientSafeOpen, WeightTransformHooks
-from musubi_tuner.modules.tp_utils import copy_to_tp_region, get_tp_size, reduce_from_tp_region
+from musubi_tuner.modules.tp_utils import (
+    broadcast,
+    copy_to_tp_region,
+    get_tp_group,
+    get_tp_rank,
+    get_tp_size,
+    reduce_from_tp_region,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -341,6 +348,106 @@ def build_prune_adaln_hooks(basis: torch.Tensor, mean: torch.Tensor) -> WeightTr
 
     return WeightTransformHooks(split_hook=split_hook)
 
+def build_tp_slice_hooks(tp_size: int, tp_rank: int) -> WeightTransformHooks | None:
+    """Streaming weight slicing hook for TP-sharded ``DiTBlock`` linears.
+
+    ``token_refiner.blocks.*``, ``adaln_proj.*``, norms, ``final_layer.*``,
+    ``*.comfy_quant``, and row-parallel ``.weight_scale`` tensors stay replicated.
+    """
+    if tp_size <= 0:
+        raise ValueError(f"MiniMax-H3 tp_size must be positive, got {tp_size}")
+    if not 0 <= tp_rank < tp_size:
+        raise ValueError(f"MiniMax-H3 tp_rank must be in [0, {tp_size}), got {tp_rank}")
+    if tp_size == 1:
+        return None
+
+    def split_hook(key: str, tensor: torch.Tensor | None):
+        canon_key = canonicalize_convrot_int8_key(key)
+        parts = canon_key.split(".")
+        if len(parts) != 5 or parts[0] != "blocks" or not parts[1].isdigit():
+            return None, None
+
+        submodule = f"{parts[2]}.{parts[3]}"
+        suffix = parts[4]
+
+        if submodule == "attn.qkv_proj" and suffix in {"weight", "weight_scale"}:
+            if tensor is None:
+                return [key], None
+            if suffix == "weight_scale" and tensor.numel() == 1:
+                return None, None
+            if tensor.shape[0] % (3 * tp_size) != 0:
+                raise ValueError(
+                    f"MiniMax-H3 {key} dim 0 ({tensor.shape[0]}) is not divisible by 3 * tp_size ({3 * tp_size})"
+                )
+            sliced = tensor.reshape(3, tp_size, -1, *tensor.shape[1:])[:, tp_rank].reshape(-1, *tensor.shape[1:])
+            return [key], [sliced.clone(memory_format=torch.contiguous_format)]
+
+        if submodule == "mlp.fc1" and suffix in {"weight", "weight_scale"}:
+            if tensor is None:
+                return [key], None
+            if suffix == "weight_scale" and tensor.numel() == 1:
+                return None, None
+            if tensor.shape[0] % (2 * tp_size) != 0:
+                raise ValueError(
+                    f"MiniMax-H3 {key} dim 0 ({tensor.shape[0]}) is not divisible by 2 * tp_size ({2 * tp_size})"
+                )
+            sliced = tensor.reshape(2, tp_size, -1, *tensor.shape[1:])[:, tp_rank].reshape(-1, *tensor.shape[1:])
+            return [key], [sliced.clone(memory_format=torch.contiguous_format)]
+
+        if submodule in {"attn.out_proj", "mlp.fc2"} and suffix == "weight":
+            if tensor is None:
+                return [key], None
+            if tensor.ndim < 2 or tensor.shape[1] % tp_size != 0:
+                raise ValueError(
+                    f"MiniMax-H3 {key} shape {tuple(tensor.shape)} dim 1 is not divisible by tp_size ({tp_size})"
+                )
+            sliced = tensor.chunk(tp_size, dim=1)[tp_rank]
+            return [key], [sliced.clone(memory_format=torch.contiguous_format)]
+
+        return None, None
+
+    return WeightTransformHooks(split_hook=split_hook)
+
+
+def _compose_weight_transform_hooks(*hooks: WeightTransformHooks | None) -> WeightTransformHooks | None:
+    """Compose multiple ``WeightTransformHooks(split_hook=...)`` sequentially."""
+    active = [hook for hook in hooks if hook is not None]
+    if not active:
+        return None
+    if len(active) == 1:
+        return active[0]
+    for hook in active:
+        if hook.rename_hook is not None or hook.concat_hook is not None:
+            raise ValueError("Composing WeightTransformHooks only supports split_hook")
+
+    def split_hook(key: str, tensor: torch.Tensor | None):
+        current_keys = [key]
+        current_tensors = None if tensor is None else [tensor]
+        any_changed = False
+        for hook in active:
+            if hook.split_hook is None:
+                continue
+            next_keys: list[str] = []
+            next_tensors: list[torch.Tensor] | None = [] if current_tensors is not None else None
+            for idx, cur_key in enumerate(current_keys):
+                cur_tensor = None if current_tensors is None else current_tensors[idx]
+                out_keys, out_tensors = hook.split_hook(cur_key, cur_tensor)
+                if out_keys is None:
+                    next_keys.append(cur_key)
+                    if next_tensors is not None:
+                        next_tensors.append(cur_tensor)
+                else:
+                    any_changed = True
+                    next_keys.extend(out_keys)
+                    if next_tensors is not None:
+                        next_tensors.extend(out_tensors)
+            current_keys = next_keys
+            current_tensors = next_tensors
+        if not any_changed:
+            return None, None
+        return current_keys, current_tensors
+
+    return WeightTransformHooks(split_hook=split_hook)
 
 class TimeEmbedder(nn.Module):
     def __init__(
@@ -1159,7 +1266,7 @@ def _load_h3_transformer_convrot_int8(
     disable_numpy_memmap: bool,
     lora_weights: list[dict] | None = None,
     lora_multipliers: list[float] | None = None,
-    prune_hooks: WeightTransformHooks | None = None,
+    weight_transform_hooks: WeightTransformHooks | None = None,
     prune_state: dict[str, torch.Tensor] | None = None,
 ) -> MiniMaxH3Model:
     """Load the transformer with ConvRot INT8 base weights.
@@ -1167,8 +1274,9 @@ def _load_h3_transformer_convrot_int8(
     BF16 checkpoints are quantized on the fly on ``quant_device`` (LoRA weights, if any,
     are merged into the BF16 weights first); ComfyUI pre-quantized checkpoints are
     converted to the Musubi layout during the same streaming pass. ``device`` is where
-    the weights end up ("cpu" under block swap). ``prune_hooks`` (--prune_adaln) rewrites
-    the AdaLN projections before the quantization decision, which then skips them.
+    the weights end up ("cpu" under block swap). ``weight_transform_hooks`` handles
+    --prune_adaln (rewriting AdaLN projections before the quantization decision, which
+    then skips them) and/or TP sharding.
     """
     from accelerate import init_empty_weights
 
@@ -1192,7 +1300,7 @@ def _load_h3_transformer_convrot_int8(
         move_to_device=(device == quant_device),
         dit_weight_dtype=None,
         disable_numpy_memmap=disable_numpy_memmap,
-        weight_transform_hooks=prune_hooks,
+        weight_transform_hooks=weight_transform_hooks,
         quantizer=quantizer,
     )
     if prune_state is not None:
@@ -1222,7 +1330,7 @@ def _load_h3_transformer_bf16(
     attn_mode: str,
     split_attn: bool,
     disable_numpy_memmap: bool,
-    prune_hooks: WeightTransformHooks | None = None,
+    weight_transform_hooks: WeightTransformHooks | None = None,
     prune_state: dict[str, torch.Tensor] | None = None,
 ) -> MiniMaxH3Model:
     from accelerate import init_empty_weights
@@ -1237,9 +1345,10 @@ def _load_h3_transformer_bf16(
     # becomes a no-op; under block swap the caller passes "cpu" and nothing changes
     device = torch.device(device)
     sd: dict[str, torch.Tensor] = {}
-    if prune_hooks is not None:
+    if weight_transform_hooks is not None:
         # streaming per-tensor load so each full [out, D] AdaLN weight is rewritten to
-        # [out, rank + 1] as it arrives; peak memory stays near the pruned model size
+        # [out, rank + 1] and/or TP-sharded as it arrives; peak memory stays near the
+        # transformed/sharded model size
         from musubi_tuner.utils.lora_utils import load_safetensors_with_fp8_optimization_and_hook
 
         sd = load_safetensors_with_fp8_optimization_and_hook(
@@ -1247,7 +1356,7 @@ def _load_h3_transformer_bf16(
             False,
             device,
             move_to_device=True,
-            weight_transform_hooks=prune_hooks,
+            weight_transform_hooks=weight_transform_hooks,
             disable_numpy_memmap=disable_numpy_memmap,
         )
         sd.update(prune_state or {})
@@ -1290,9 +1399,26 @@ def load_h3_transformer(
     lora_weights: list[dict] | None = None,
     lora_multipliers: list[float] | None = None,
     prune_adaln: bool = False,
+    tp_size: int | None = None,
+    tp_rank: int | None = None,
 ) -> MiniMaxH3Model:
     if dtype != torch.bfloat16:
         raise ValueError("MiniMax-H3 accepts only BF16 transformer checkpoints")
+    resolved_tp_size = get_tp_size() if tp_size is None else tp_size
+    if resolved_tp_size <= 0:
+        raise ValueError(f"MiniMax-H3 tp_size must be positive, got {resolved_tp_size}")
+    if tp_rank is None:
+        if resolved_tp_size > 1 and get_tp_size() != resolved_tp_size:
+            raise RuntimeError(
+                f"MiniMax-H3 load_h3_transformer with tp_size={resolved_tp_size} requires "
+                f"init_tp({resolved_tp_size}) or explicit tp_rank (got get_tp_size()={get_tp_size()})"
+            )
+        resolved_tp_rank = 0 if resolved_tp_size == 1 else get_tp_rank()
+    else:
+        resolved_tp_rank = tp_rank
+    if not 0 <= resolved_tp_rank < resolved_tp_size:
+        raise ValueError(f"MiniMax-H3 tp_rank must be in [0, {resolved_tp_size}), got {resolved_tp_rank}")
+
     files = resolve_safetensors_files(checkpoint_path)
     # Pre-quantized ConvRot INT8 artifacts (full or pruned) and pruned BF16 artifacts are
     # detected from their tensor structure; --convrot_int8 additionally quantizes BF16
@@ -1301,6 +1427,7 @@ def load_h3_transformer(
     prequantized = has_comfy_quant_tensors(files, disable_numpy_memmap=disable_numpy_memmap)
     use_convrot_int8 = convrot_int8 or prequantized
     config = classify_h3_transformer(files, allow_convrot_int8=use_convrot_int8)
+    config = replace(config, tp_size=resolved_tp_size)
     prune_hooks: WeightTransformHooks | None = None
     prune_state: dict[str, torch.Tensor] | None = None
     if prune_adaln:
@@ -1314,12 +1441,23 @@ def load_h3_transformer(
         else:
             config = replace(config, adaln_rank=H3_PRUNE_ADALN_RANK)
             basis, mean = compute_pruned_adaln_basis(read_h3_time_embedder_state(files), config)
+            if resolved_tp_size > 1 and get_tp_size() == resolved_tp_size and dist.is_initialized():
+                if dist.get_backend(get_tp_group()) == "nccl":
+                    cuda_dev = torch.device("cuda", torch.cuda.current_device())
+                    basis_b = broadcast(basis.to(cuda_dev), src=0)
+                    mean_b = broadcast(mean.to(cuda_dev), src=0)
+                    basis, mean = basis_b.cpu(), mean_b.cpu()
+                else:
+                    broadcast(basis, src=0)
+                    broadcast(mean, src=0)
             prune_hooks = build_prune_adaln_hooks(basis, mean)
             prune_state = {"adaln_basis": basis, "adaln_mean": mean}
             logger.info(
                 f"Pruning MiniMax-H3 AdaLN projections at load time (mean-centered rank-{H3_PRUNE_ADALN_RANK} basis,"
                 " time embedder retained)"
             )
+    tp_hooks = build_tp_slice_hooks(resolved_tp_size, resolved_tp_rank)
+    weight_transform_hooks = _compose_weight_transform_hooks(prune_hooks, tp_hooks)
     if use_convrot_int8:
         device = torch.device(device)
         return _load_h3_transformer_convrot_int8(
@@ -1333,7 +1471,7 @@ def load_h3_transformer(
             disable_numpy_memmap=disable_numpy_memmap,
             lora_weights=lora_weights,
             lora_multipliers=lora_multipliers,
-            prune_hooks=prune_hooks,
+            weight_transform_hooks=weight_transform_hooks,
             prune_state=prune_state,
         )
     if lora_weights:
@@ -1345,6 +1483,6 @@ def load_h3_transformer(
         attn_mode=attn_mode,
         split_attn=split_attn,
         disable_numpy_memmap=disable_numpy_memmap,
-        prune_hooks=prune_hooks,
+        weight_transform_hooks=weight_transform_hooks,
         prune_state=prune_state,
     )
