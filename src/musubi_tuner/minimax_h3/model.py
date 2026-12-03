@@ -52,6 +52,7 @@ from musubi_tuner.modules.convrot_int8_utils import canonicalize_convrot_int8_ke
 from musubi_tuner.modules.custom_offloading_utils import BlockSwapConfig, create_offloader
 from musubi_tuner.utils.model_utils import create_cpu_offloading_wrapper
 from musubi_tuner.utils.safetensors_utils import MemoryEfficientSafeOpen, WeightTransformHooks
+from musubi_tuner.modules.tp_utils import copy_to_tp_region, get_tp_size, reduce_from_tp_region
 
 logger = logging.getLogger(__name__)
 
@@ -84,6 +85,7 @@ class MiniMaxH3Config:
     # SiLU'd output is projected onto a load-time mean-centered rank-r SVD basis; AdaLN
     # projections take the r basis coefficients plus a constant channel carrying the mean
     adaln_rank: int | None = None
+    tp_size: int = 1
 
     def __post_init__(self) -> None:
         integer_fields = (
@@ -121,6 +123,16 @@ class MiniMaxH3Config:
                 raise ValueError("MiniMax-H3 pruned AdaLN requires time_embed_dim=8")
         if self.adaln_rank is not None and self.adaln_rank <= 0:
             raise ValueError("MiniMax-H3 self-pruned AdaLN rank must be positive")
+        if self.tp_size <= 0:
+            raise ValueError("MiniMax-H3 tp_size must be positive")
+        if self.num_attention_heads % self.tp_size != 0:
+            raise ValueError(
+                f"MiniMax-H3 num_attention_heads ({self.num_attention_heads}) must be divisible by tp_size ({self.tp_size})"
+            )
+        if self.ffn_hidden_size % self.tp_size != 0:
+            raise ValueError(
+                f"MiniMax-H3 ffn_hidden_size ({self.ffn_hidden_size}) must be divisible by tp_size ({self.tp_size})"
+            )
 
     @property
     def is_pruned(self) -> bool:
@@ -419,11 +431,17 @@ class Attention(nn.Module):
         split_attn: bool,
         dtype: torch.dtype,
         device: torch.device | str | None = None,
+        tp_size: int = 1,
     ) -> None:
         super().__init__()
-        self.num_heads = num_heads
+        if tp_size <= 0:
+            raise ValueError(f"MiniMax-H3 tp_size must be positive, got {tp_size}")
+        if num_heads % tp_size != 0:
+            raise ValueError(f"MiniMax-H3 num_heads ({num_heads}) must be divisible by tp_size ({tp_size})")
+        self.tp_size = tp_size
+        self.num_heads = num_heads // tp_size
         self.head_dim = head_dim
-        self.inner_dim = num_heads * head_dim
+        self.inner_dim = self.num_heads * head_dim
         self.attn_mode = attn_mode
         self.split_attn = split_attn
         self.qkv_proj = nn.Linear(hidden_size, self.inner_dim * 3, bias=False, dtype=dtype, device=device)
@@ -433,6 +451,13 @@ class Attention(nn.Module):
 
     def forward(self, hidden_states: torch.Tensor, rotation_table: torch.Tensor | None = None) -> torch.Tensor:
         batch_size, sequence_length, _ = hidden_states.shape
+        if self.tp_size > 1:
+            if get_tp_size() != self.tp_size:
+                raise RuntimeError(
+                    f"MiniMax-H3 Attention tp_size={self.tp_size} requires init_tp({self.tp_size}) "
+                    f"(got tp_size={get_tp_size()})"
+                )
+            hidden_states = copy_to_tp_region(hidden_states)
         query, key, value = self.qkv_proj(hidden_states).split(self.inner_dim, dim=-1)
         query = self.q_norm(query.reshape(batch_size, sequence_length, self.num_heads, self.head_dim))
         key = self.k_norm(key.reshape(batch_size, sequence_length, self.num_heads, self.head_dim))
@@ -450,7 +475,10 @@ class Attention(nn.Module):
 
         params = AttentionParams.create_attention_params(self.attn_mode, self.split_attn)
         output = attention([query, key, value], attn_params=params)
-        return self.out_proj(output)
+        output = self.out_proj(output)
+        if self.tp_size > 1:
+            output = reduce_from_tp_region(output)
+        return output
 
 
 class MLP(nn.Module):
@@ -461,14 +489,31 @@ class MLP(nn.Module):
         *,
         dtype: torch.dtype,
         device: torch.device | str | None = None,
+        tp_size: int = 1,
     ) -> None:
         super().__init__()
-        self.fc1 = nn.Linear(hidden_size, ffn_hidden_size * 2, bias=False, dtype=dtype, device=device)
-        self.fc2 = nn.Linear(ffn_hidden_size, hidden_size, bias=False, dtype=dtype, device=device)
+        if tp_size <= 0:
+            raise ValueError(f"MiniMax-H3 tp_size must be positive, got {tp_size}")
+        if ffn_hidden_size % tp_size != 0:
+            raise ValueError(f"MiniMax-H3 ffn_hidden_size ({ffn_hidden_size}) must be divisible by tp_size ({tp_size})")
+        self.tp_size = tp_size
+        local_ffn_hidden_size = ffn_hidden_size // tp_size
+        self.fc1 = nn.Linear(hidden_size, local_ffn_hidden_size * 2, bias=False, dtype=dtype, device=device)
+        self.fc2 = nn.Linear(local_ffn_hidden_size, hidden_size, bias=False, dtype=dtype, device=device)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        if self.tp_size > 1:
+            if get_tp_size() != self.tp_size:
+                raise RuntimeError(
+                    f"MiniMax-H3 MLP tp_size={self.tp_size} requires init_tp({self.tp_size}) "
+                    f"(got tp_size={get_tp_size()})"
+                )
+            hidden_states = copy_to_tp_region(hidden_states)
         gate, values = self.fc1(hidden_states).chunk(2, dim=-1)
-        return self.fc2(F.silu(gate) * values)
+        output = self.fc2(F.silu(gate) * values)
+        if self.tp_size > 1:
+            output = reduce_from_tp_region(output)
+        return output
 
 
 class RefinerBlock(nn.Module):
@@ -548,8 +593,15 @@ class DiTBlock(nn.Module):
             split_attn=split_attn,
             dtype=dtype,
             device=device,
+            tp_size=config.tp_size,
         )
-        self.mlp = MLP(config.hidden_size, config.ffn_hidden_size, dtype=dtype, device=device)
+        self.mlp = MLP(
+            config.hidden_size,
+            config.ffn_hidden_size,
+            dtype=dtype,
+            device=device,
+            tp_size=config.tp_size,
+         )
         self.adaln_proj = AdalnProj(
             config.adaln_in_features,
             config.hidden_size,
