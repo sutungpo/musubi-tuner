@@ -27,6 +27,8 @@ import huggingface_hub
 import toml
 
 import torch
+import torch.distributed as dist
+from musubi_tuner.modules.tp_utils import all_reduce as tp_all_reduce, broadcast as tp_broadcast
 from tqdm import tqdm
 from accelerate.utils import set_seed
 from accelerate import Accelerator, PartialState
@@ -208,13 +210,22 @@ class NetworkTrainer:
         L2 norms) and grad/max (max absolute element).
         Returns empty dict if no parameters have gradients.
         """
-        grads = [p.grad.detach() for p in params if p.grad is not None]
-        if not grads:
+        params = [p for p in params if p.grad is not None]
+        if not params:
             return {}
+        grads = [p.grad.detach() for p in params]
         per_norm = torch.stack([g.norm() for g in grads])
-        total_norm = per_norm.norm()
         mean_norm = per_norm.mean()
         max_grad = torch.stack([g.abs().max() for g in grads]).max()
+        if self.is_tp_enabled:
+            total_norm = self._tp_total_grad_norm(params)
+            tp_all_reduce(max_grad, op=dist.ReduceOp.MAX)
+            return {
+                "grad/norm": total_norm.item(),
+                "grad/mean_norm": mean_norm.item(),
+                "grad/max": max_grad.item(),
+            }
+        total_norm = per_norm.norm()
         return {
             "grad/norm": total_norm.item(),
             "grad/mean_norm": mean_norm.item(),
@@ -922,8 +933,8 @@ class NetworkTrainer:
         except Exception:
             pass
 
-        if distributed_state.num_processes <= 1:
-            # If only one device is available, just use the original prompt list. We don't need to care about the distribution of prompts.
+        if distributed_state.num_processes <= 1 or self.is_tp_enabled:
+            # Under pure TP, all ranks run every prompt in lockstep; only main process writes/logs samples.
             with torch.no_grad(), accelerator.autocast():
                 for sample_parameter in sample_parameters:
                     self.sample_image_inference(
@@ -992,13 +1003,31 @@ class NetworkTrainer:
         device = accelerator.device
         if seed is not None:
             torch.manual_seed(seed)
-            torch.cuda.manual_seed(seed)
+            if torch.cuda.is_available():
+                torch.cuda.manual_seed(seed)
             generator = torch.Generator(device=device).manual_seed(seed)
         else:
-            # True random sample image generation
-            torch.seed()
-            torch.cuda.seed()
-            generator = torch.Generator(device=device).manual_seed(torch.initial_seed())
+            # True random sample image generation (synchronized across TP ranks)
+            if self.is_tp_enabled:
+                if accelerator.is_main_process:
+                    torch.seed()
+                    if torch.cuda.is_available():
+                        torch.cuda.seed()
+                    drawn_seed = torch.initial_seed() & ((1 << 63) - 1)
+                else:
+                    drawn_seed = 0
+                seed_tensor = torch.tensor([drawn_seed], dtype=torch.int64, device=device)
+                tp_broadcast(seed_tensor, src=0)
+                synced_seed = int(seed_tensor.item())
+                torch.manual_seed(synced_seed)
+                if torch.cuda.is_available():
+                    torch.cuda.manual_seed(synced_seed)
+                generator = torch.Generator(device=device).manual_seed(synced_seed)
+            else:
+                torch.seed()
+                if torch.cuda.is_available():
+                    torch.cuda.seed()
+                generator = torch.Generator(device=device).manual_seed(torch.initial_seed())
 
         logger.info(f"prompt: {prompt}")
         logger.info(f"height: {height}")
@@ -1065,7 +1094,8 @@ class NetworkTrainer:
             f"{'' if args.output_name is None else args.output_name + '_'}{num_suffix}_{prompt_idx:02d}_{ts_str}{seed_suffix}"
         )
 
-        self.save_sample(accelerator, args, sample_parameter, video, save_dir, save_path, steps)
+        if not self.is_tp_enabled or accelerator.is_main_process:
+            self.save_sample(accelerator, args, sample_parameter, video, save_dir, save_path, steps)
 
         # Move models back to initial state
         vae.to("cpu")
@@ -1458,6 +1488,55 @@ class NetworkTrainer:
         """
         return {}
 
+    @property
+    def is_tp_enabled(self) -> bool:
+        """True when pure tensor parallelism (tp_size > 1) is active instead of DDP."""
+        return False
+
+    def on_accelerator_ready(self, args: argparse.Namespace, accelerator: Accelerator) -> None:
+        """Called immediately after ``prepare_accelerator(args)`` initializes distributed state."""
+
+    def sync_tp_gradients(self, network) -> None:
+        """All-reduce gradients for TP-replicated parameters across TP ranks."""
+
+    def prepare_tp_save(self, network) -> None:
+        """Run collective TP state gathering across all ranks before main-process checkpoint saving."""
+
+    def _tp_total_grad_norm(self, params) -> Optional[torch.Tensor]:
+        rep_sq_norms = []
+        sharded_sq_norms = []
+        device = None
+        for p in params:
+            if p.grad is None:
+                continue
+            g = p.grad.detach()
+            if device is None:
+                device = g.device
+            sq = g.float().pow(2).sum()
+            if getattr(p, "_tp_replicated", False):
+                rep_sq_norms.append(sq)
+            else:
+                sharded_sq_norms.append(sq)
+        if device is None:
+            return None
+        rep_sq = torch.stack(rep_sq_norms).sum() if rep_sq_norms else torch.zeros((), dtype=torch.float32, device=device)
+        sharded_sq = (
+            torch.stack(sharded_sq_norms).sum() if sharded_sq_norms else torch.zeros((), dtype=torch.float32, device=device)
+        )
+        tp_all_reduce(sharded_sq, op=dist.ReduceOp.SUM)
+        return (rep_sq + sharded_sq).sqrt()
+
+    def clip_tp_grad_norm_(self, params, max_grad_norm: float) -> torch.Tensor:
+        params = [p for p in params if p.grad is not None]
+        total_norm = self._tp_total_grad_norm(params)
+        if total_norm is None:
+            return torch.tensor(0.0)
+        clip_coef = float(max_grad_norm) / (total_norm + 1e-6)
+        clip_coef_clamped = torch.clamp(clip_coef, max=1.0)
+        for p in params:
+            p.grad.detach().mul_(clip_coef_clamped.to(device=p.grad.device, dtype=p.grad.dtype))
+        return total_norm
+
     # endregion extension seams
 
     def train(self, args):
@@ -1621,6 +1700,12 @@ class NetworkTrainer:
         # prepare accelerator
         logger.info("preparing accelerator")
         accelerator = prepare_accelerator(args)
+        self.on_accelerator_ready(args, accelerator)
+        if self.is_tp_enabled:
+            seed_tensor = torch.tensor([int(args.seed)], dtype=torch.int64, device=accelerator.device)
+            tp_broadcast(seed_tensor, src=0)
+            args.seed = int(seed_tensor.item())
+            set_seed(args.seed)
         if args.mixed_precision is None:
             args.mixed_precision = accelerator.mixed_precision
             logger.info(f"mixed precision set to {args.mixed_precision} / mixed precisionを{args.mixed_precision}に設定")
@@ -1764,6 +1849,7 @@ class NetworkTrainer:
         # num workers for data loader: if 0, persistent_workers is not available
         n_workers = min(args.max_data_loader_n_workers, os.cpu_count())  # cpu_count or max_data_loader_n_workers
 
+        dl_generator = torch.Generator().manual_seed(int(args.seed)) if self.is_tp_enabled else None
         train_dataloader = torch.utils.data.DataLoader(
             train_dataset_group,
             batch_size=1,
@@ -1771,12 +1857,14 @@ class NetworkTrainer:
             collate_fn=collator,
             num_workers=n_workers,
             persistent_workers=args.persistent_data_loader_workers,
+            generator=dl_generator,
         )
 
         # calculate max_train_steps
         if args.max_train_epochs is not None:
+            dp_processes = 1 if self.is_tp_enabled else accelerator.num_processes
             args.max_train_steps = args.max_train_epochs * math.ceil(
-                len(train_dataloader) / accelerator.num_processes / args.gradient_accumulation_steps
+                len(train_dataloader) / dp_processes / args.gradient_accumulation_steps
             )
             accelerator.print(
                 f"override steps. steps for {args.max_train_epochs} epochs is / 指定エポックまでのステップ数: {args.max_train_steps}"
@@ -1837,19 +1925,35 @@ class NetworkTrainer:
             transformer.to(dit_weight_dtype)
 
         blocks_to_swap = self.blocks_to_swap or 0
-        if blocks_to_swap > 0:
-            transformer = accelerator.prepare(transformer, device_placement=[not blocks_to_swap > 0])
-            accelerator.unwrap_model(transformer).move_to_device_except_swap_blocks(accelerator.device)  # reduce peak memory usage
-            accelerator.unwrap_model(transformer).prepare_block_swap_before_forward()
+        if self.is_tp_enabled:
+            if blocks_to_swap > 0:
+                accelerator.unwrap_model(transformer).prepare_block_swap_before_forward()
+            else:
+                transformer.to(accelerator.device)
+
+            if args.compile:
+                transformer = self.compile_transformer(args, transformer)
+                transformer.__dict__["_orig_mod"] = transformer  # for annoying accelerator checks
+
+            network.to(accelerator.device)
+            optimizer, lr_scheduler = accelerator.prepare(optimizer, lr_scheduler)
+            training_model = network
         else:
-            transformer = accelerator.prepare(transformer)
+            if blocks_to_swap > 0:
+                transformer = accelerator.prepare(transformer, device_placement=[not blocks_to_swap > 0])
+                accelerator.unwrap_model(transformer).move_to_device_except_swap_blocks(accelerator.device)  # reduce peak memory usage
+                accelerator.unwrap_model(transformer).prepare_block_swap_before_forward()
+            else:
+                transformer = accelerator.prepare(transformer)
 
-        if args.compile:
-            transformer = self.compile_transformer(args, transformer)
-            transformer.__dict__["_orig_mod"] = transformer  # for annoying accelerator checks
+            if args.compile:
+                transformer = self.compile_transformer(args, transformer)
+                transformer.__dict__["_orig_mod"] = transformer  # for annoying accelerator checks
 
-        network, optimizer, train_dataloader, lr_scheduler = accelerator.prepare(network, optimizer, train_dataloader, lr_scheduler)
-        training_model = network
+            network, optimizer, train_dataloader, lr_scheduler = accelerator.prepare(
+                network, optimizer, train_dataloader, lr_scheduler
+            )
+            training_model = network
 
         if args.gradient_checkpointing:
             transformer.train()
@@ -2172,6 +2276,8 @@ class NetworkTrainer:
                 # torch.compiler.cudagraph_mark_step_begin() # for cudagraphs
 
                 latents = batch["latents"]
+                if self.is_tp_enabled:
+                    latents = latents.to(accelerator.device)
 
                 with accelerator.accumulate(training_model):
                     accelerator.unwrap_model(network).on_step_start()
@@ -2199,20 +2305,27 @@ class NetworkTrainer:
                     grad_metrics = {}
                     accelerator.backward(loss)
                     if accelerator.sync_gradients:
-                        # self.all_reduce_network(accelerator, network)  # sync DDP grad manually
-                        state = accelerate.PartialState()
-                        if state.distributed_type != accelerate.DistributedType.NO:
-                            for param in network.parameters():
-                                if param.grad is not None:
-                                    param.grad = accelerator.reduce(param.grad, reduction="mean")
+                        if self.is_tp_enabled:
+                            self.sync_tp_gradients(network)
+                            if args.log_grad_metrics and len(accelerator.trackers) > 0:
+                                grad_metrics = self.collect_grad_metrics(network.parameters())
+                            if args.max_grad_norm != 0.0:
+                                params_to_clip = accelerator.unwrap_model(network).get_trainable_params()
+                                self.clip_tp_grad_norm_(params_to_clip, args.max_grad_norm)
+                        else:
+                            # self.all_reduce_network(accelerator, network)  # sync DDP grad manually
+                            state = accelerate.PartialState()
+                            if state.distributed_type != accelerate.DistributedType.NO:
+                                for param in network.parameters():
+                                    if param.grad is not None:
+                                        param.grad = accelerator.reduce(param.grad, reduction="mean")
 
-                        if args.log_grad_metrics and len(accelerator.trackers) > 0:
-                            grad_metrics = self.collect_grad_metrics(network.parameters())
+                            if args.log_grad_metrics and len(accelerator.trackers) > 0:
+                                grad_metrics = self.collect_grad_metrics(network.parameters())
 
-                        if args.max_grad_norm != 0.0:
-                            params_to_clip = accelerator.unwrap_model(network).get_trainable_params()
-                            accelerator.clip_grad_norm_(params_to_clip, args.max_grad_norm)
-
+                            if args.max_grad_norm != 0.0:
+                                params_to_clip = accelerator.unwrap_model(network).get_trainable_params()
+                                accelerator.clip_grad_norm_(params_to_clip, args.max_grad_norm)
                     optimizer.step()
                     lr_scheduler.step()
                     optimizer.zero_grad(set_to_none=True)
@@ -2243,6 +2356,8 @@ class NetworkTrainer:
                             last_sampled_step = global_step
 
                         if should_saving:
+                            if self.is_tp_enabled:
+                                self.prepare_tp_save(accelerator.unwrap_model(network))
                             accelerator.wait_for_everyone()
                             if accelerator.is_main_process:
                                 ckpt_name = train_utils.get_step_ckpt_name(args.output_name, global_step)
@@ -2292,6 +2407,8 @@ class NetworkTrainer:
             optimizer_eval_fn()
             if args.save_every_n_epochs is not None:
                 saving = (epoch + 1) % args.save_every_n_epochs == 0 and (epoch + 1) < num_train_epochs
+                if saving and self.is_tp_enabled:
+                    self.prepare_tp_save(accelerator.unwrap_model(network))
                 if is_main_process and saving:
                     ckpt_name = train_utils.get_epoch_ckpt_name(args.output_name, epoch + 1)
                     save_model(ckpt_name, accelerator.unwrap_model(network), global_step, epoch + 1)
@@ -2313,6 +2430,9 @@ class NetworkTrainer:
         # metadata["ss_epoch"] = str(num_train_epochs)
         metadata["ss_training_finished_at"] = str(time.time())
 
+        if self.is_tp_enabled:
+            self.prepare_tp_save(accelerator.unwrap_model(network))
+
         if is_main_process:
             network = accelerator.unwrap_model(network)
 
@@ -2327,3 +2447,6 @@ class NetworkTrainer:
             save_model(ckpt_name, network, global_step, num_train_epochs, force_sync_upload=True)
 
             logger.info("model saved.")
+
+        if self.is_tp_enabled:
+            accelerator.wait_for_everyone()

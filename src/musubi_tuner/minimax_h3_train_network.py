@@ -88,7 +88,7 @@ from musubi_tuner.training.sampling_prompts import load_prompts
 from musubi_tuner.training.trainer_base import DiTOutput, NetworkTrainer, wandb_tracker_and_module
 from musubi_tuner.utils.device_utils import clean_memory_on_device, synchronize_device
 from musubi_tuner.utils import model_utils
-from musubi_tuner.modules.tp_utils import init_tp
+from musubi_tuner.modules.tp_utils import broadcast as tp_broadcast, get_tp_size, init_tp
 
 logger = logging.getLogger(__name__)
 
@@ -679,6 +679,20 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         self._warned_notices: set[str] = set()
 
     @property
+    def is_tp_enabled(self) -> bool:
+        return get_tp_size() > 1
+
+    def on_accelerator_ready(self, args: argparse.Namespace, accelerator: Accelerator) -> None:
+        del accelerator
+        init_tp(args.tp_size)
+
+    def sync_tp_gradients(self, network) -> None:
+        lora_minimax_h3.sync_tp_gradients(network)
+
+    def prepare_tp_save(self, network) -> None:
+        lora_minimax_h3.prepare_tp_save_state_dict(network)
+
+    @property
     def architecture(self) -> str:
         return ARCHITECTURE_MINIMAX_H3
 
@@ -849,6 +863,8 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                 )
         if args.tp_size not in {1, 2}:
             raise ValueError(f"MiniMax-H3 --tp_size must be 1 or 2, got {args.tp_size}")
+        if args.tp_size > 1 and args.mixed_precision == "fp16":
+            raise ValueError("MiniMax-H3 --tp_size > 1 requires BF16/no mixed precision (GradScaler fp16 is not supported)")
 
     def convert_weight_keys(self, weights_sd: dict[str, torch.Tensor], network_module):
         # --base_weights: the de-distillation training adapters are published in the Diffusers key format
@@ -1089,7 +1105,9 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             )
         synchronize_device(device)
         clean_memory_on_device(device)
-
+        if get_tp_size() > 1 and not accelerator.is_main_process:
+            return sample.video
+        
         logger.info("Decoding MiniMax-H3 training sample video")
         video_vae = vae.video_vae
         video_vae.to(device)
@@ -1577,6 +1595,8 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         self._audio_items_seen += int(runtime.audio_present.numel())
         self._audio_supervised_seen += int(runtime.audio_present.sum().item())
         device = latents.device
+        if self.is_tp_enabled:
+            tp_broadcast(noise, src=0)
         noisy_video, timesteps = self.get_noisy_model_input_and_timesteps(
             args, noise, latents, batch["timesteps"], noise_scheduler, device, dit_dtype
         )
@@ -1586,6 +1606,8 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         sigma_audio = shift_sigma(base, args.h3_shift_audio)
         audio_latents = batch["latents_audio"].to(device=device)
         audio_noise = torch.randn_like(audio_latents)
+        if self.is_tp_enabled:
+            tp_broadcast(audio_noise, src=0)
         noisy_audio = (1.0 - sigma_audio) * audio_latents + sigma_audio * audio_noise
 
         visual_conditions, audio_conditions = augment_condition_latents(
@@ -1605,6 +1627,9 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             audio_clean=args.h3_audio_cond_clean,
             device=device,
         )
+        if self.is_tp_enabled:
+            for tensor in (*visual_conditions, *audio_conditions, *teacher_visual_conditions, *teacher_audio_conditions):
+                tp_broadcast(tensor, src=0)
         output = self.call_dit(
             args,
             accelerator,
@@ -1643,6 +1668,8 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             u = torch.tensor(timesteps, device=device)
         else:
             u = torch.rand((noise.shape[0],), device=device)
+        if self.is_tp_enabled:
+            tp_broadcast(u, src=0)
         lower, upper = _base_sigma_range(args)
         base = _base_sigma_from_uniform(
             u,
