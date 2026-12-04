@@ -2432,6 +2432,7 @@ class NetworkTrainer:
 
         if self.is_tp_enabled:
             self.prepare_tp_save(accelerator.unwrap_model(network))
+            accelerator.wait_for_everyone()
 
         if is_main_process:
             network = accelerator.unwrap_model(network)
@@ -2447,6 +2448,3 @@ class NetworkTrainer:
             save_model(ckpt_name, network, global_step, num_train_epochs, force_sync_upload=True)
 
             logger.info("model saved.")
-
-        if self.is_tp_enabled:
-            accelerator.wait_for_everyone()
