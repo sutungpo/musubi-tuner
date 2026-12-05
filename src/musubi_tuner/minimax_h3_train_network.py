@@ -865,6 +865,8 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             raise ValueError(f"MiniMax-H3 --tp_size must be 1 or 2, got {args.tp_size}")
         if args.tp_size > 1 and args.mixed_precision == "fp16":
             raise ValueError("MiniMax-H3 --tp_size > 1 requires BF16/no mixed precision (GradScaler fp16 is not supported)")
+        if args.sequence_parallel and args.tp_size <= 1:
+            raise ValueError("MiniMax-H3 --sequence_parallel requires --tp_size > 1")
 
     def convert_weight_keys(self, weights_sd: dict[str, torch.Tensor], network_module):
         # --base_weights: the de-distillation training adapters are published in the Diffusers key format
@@ -1200,6 +1202,8 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         if self._audio_items_seen > 0:
             # fraction observed on this rank so far (exact once a full epoch has run)
             metadata["ss_minimax_h3_supervised_audio_fraction"] = round(self._audio_supervised_seen / self._audio_items_seen, 6)
+        if args.sequence_parallel:
+            metadata["ss_minimax_h3_sequence_parallel"] = True
         return metadata
 
     def load_transformer(
@@ -1238,12 +1242,11 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             disable_numpy_memmap=args.disable_numpy_memmap,
             convrot_int8=args.convrot_int8,
             convrot_int8_bwd=args.convrot_int8_bwd,
-            # quantization runs on the accelerator device even when the weights load to CPU
-            # for block swap (cf. the Krea 2 calc-device fix in #1008)
             quant_device=accelerator.device,
             lora_weights=lora_weights,
             lora_multipliers=args.base_weights_multiplier if lora_weights else None,
             prune_adaln=args.prune_adaln,
+            sequence_parallel=args.sequence_parallel,
         )
         self._base_weights_merged_at_load = lora_weights is not None
         # pre-quantized ConvRot INT8 checkpoints are detected during loading, so the
@@ -1935,6 +1938,11 @@ def minimax_h3_setup_parser(parser: argparse.ArgumentParser) -> argparse.Argumen
         default=1,
         choices=[1, 2],
         help="Tensor parallelism size across GPUs (1 = disabled, 2 = 2-GPU TP).",
+    )
+    parser.add_argument(
+        "--sequence_parallel",
+        action="store_true",
+        help="Enable Megatron-style sequence parallelism across TP GPUs (requires --tp_size > 1).",
     )
     return parser
 
