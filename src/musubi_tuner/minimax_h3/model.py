@@ -56,10 +56,14 @@ from musubi_tuner.utils.safetensors_utils import MemoryEfficientSafeOpen, Weight
 from musubi_tuner.modules.tp_utils import (
     broadcast,
     copy_to_tp_region,
+    gather_from_sp_region,
+    gather_sp_to_replicated,
     get_tp_group,
     get_tp_rank,
     get_tp_size,
     reduce_from_tp_region,
+    reduce_scatter_to_sp_region,
+    scatter_to_sp_region,
 )
 
 logger = logging.getLogger(__name__)
@@ -94,6 +98,7 @@ class MiniMaxH3Config:
     # projections take the r basis coefficients plus a constant channel carrying the mean
     adaln_rank: int | None = None
     tp_size: int = 1
+    sequence_parallel: bool = False
 
     def __post_init__(self) -> None:
         integer_fields = (
@@ -141,6 +146,8 @@ class MiniMaxH3Config:
             raise ValueError(
                 f"MiniMax-H3 ffn_hidden_size ({self.ffn_hidden_size}) must be divisible by tp_size ({self.tp_size})"
             )
+        if self.sequence_parallel and self.tp_size <= 1:
+            raise ValueError("MiniMax-H3 sequence_parallel requires tp_size > 1")
 
     @property
     def is_pruned(self) -> bool:
@@ -396,9 +403,11 @@ def build_tp_slice_hooks(tp_size: int, tp_rank: int) -> WeightTransformHooks | N
             sliced = tensor.reshape(2, tp_size, -1, *tensor.shape[1:])[:, tp_rank].reshape(-1, *tensor.shape[1:])
             return [key], [sliced.clone(memory_format=torch.contiguous_format)]
 
-        if submodule in {"attn.out_proj", "mlp.fc2"} and suffix == "weight":
+        if submodule in {"attn.out_proj", "mlp.fc2"} and (suffix == "weight" or is_scale):
             if tensor is None:
                 return [key], None
+            if is_scale and tensor.numel() == 1:
+                return None, None
             if tensor.ndim < 2 or tensor.shape[1] % tp_size != 0:
                 raise ValueError(
                     f"MiniMax-H3 {key} shape {tuple(tensor.shape)} dim 1 is not divisible by tp_size ({tp_size})"
@@ -541,6 +550,7 @@ class Attention(nn.Module):
         dtype: torch.dtype,
         device: torch.device | str | None = None,
         tp_size: int = 1,
+        sequence_parallel: bool = False
     ) -> None:
         super().__init__()
         if tp_size <= 0:
@@ -557,16 +567,25 @@ class Attention(nn.Module):
         self.q_norm = nn.RMSNorm(head_dim, eps=qk_norm_eps, dtype=dtype, device=device)
         self.k_norm = nn.RMSNorm(head_dim, eps=qk_norm_eps, dtype=dtype, device=device)
         self.out_proj = nn.Linear(self.inner_dim, hidden_size, bias=False, dtype=dtype, device=device)
+        self.sequence_parallel = sequence_parallel and tp_size > 1
 
-    def forward(self, hidden_states: torch.Tensor, rotation_table: torch.Tensor | None = None) -> torch.Tensor:
-        batch_size, sequence_length, _ = hidden_states.shape
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        rotation_table: torch.Tensor | None = None,
+        sp_unpad_len: int | None = None,
+    ) -> torch.Tensor:
         if self.tp_size > 1:
             if get_tp_size() != self.tp_size:
                 raise RuntimeError(
                     f"MiniMax-H3 Attention tp_size={self.tp_size} requires init_tp({self.tp_size}) "
                     f"(got tp_size={get_tp_size()})"
                 )
-            hidden_states = copy_to_tp_region(hidden_states)
+            if self.sequence_parallel:
+                hidden_states = gather_from_sp_region(hidden_states, seq_dim=1, unpad_len=sp_unpad_len)
+            else:
+                hidden_states = copy_to_tp_region(hidden_states)
+        batch_size, sequence_length, _ = hidden_states.shape
         query, key, value = self.qkv_proj(hidden_states).split(self.inner_dim, dim=-1)
         query = self.q_norm(query.reshape(batch_size, sequence_length, self.num_heads, self.head_dim))
         key = self.k_norm(key.reshape(batch_size, sequence_length, self.num_heads, self.head_dim))
@@ -586,7 +605,10 @@ class Attention(nn.Module):
         output = attention([query, key, value], attn_params=params)
         output = self.out_proj(output)
         if self.tp_size > 1:
-            output = reduce_from_tp_region(output)
+            if self.sequence_parallel:
+                output = reduce_scatter_to_sp_region(output, seq_dim=1)
+            else:
+                output = reduce_from_tp_region(output)
         return output
 
 
@@ -599,6 +621,7 @@ class MLP(nn.Module):
         dtype: torch.dtype,
         device: torch.device | str | None = None,
         tp_size: int = 1,
+        sequence_parallel: bool = False
     ) -> None:
         super().__init__()
         if tp_size <= 0:
@@ -609,19 +632,26 @@ class MLP(nn.Module):
         local_ffn_hidden_size = ffn_hidden_size // tp_size
         self.fc1 = nn.Linear(hidden_size, local_ffn_hidden_size * 2, bias=False, dtype=dtype, device=device)
         self.fc2 = nn.Linear(local_ffn_hidden_size, hidden_size, bias=False, dtype=dtype, device=device)
+        self.sequence_parallel = sequence_parallel and tp_size > 1
 
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    def forward(self, hidden_states: torch.Tensor, sp_unpad_len: int | None = None) -> torch.Tensor:
         if self.tp_size > 1:
             if get_tp_size() != self.tp_size:
                 raise RuntimeError(
                     f"MiniMax-H3 MLP tp_size={self.tp_size} requires init_tp({self.tp_size}) "
                     f"(got tp_size={get_tp_size()})"
                 )
-            hidden_states = copy_to_tp_region(hidden_states)
+            if self.sequence_parallel:
+                hidden_states = gather_from_sp_region(hidden_states, seq_dim=1, unpad_len=sp_unpad_len)
+            else:
+                hidden_states = copy_to_tp_region(hidden_states)
         gate, values = self.fc1(hidden_states).chunk(2, dim=-1)
         output = self.fc2(F.silu(gate) * values)
         if self.tp_size > 1:
-            output = reduce_from_tp_region(output)
+            if self.sequence_parallel:
+                output = reduce_scatter_to_sp_region(output, seq_dim=1)
+            else:
+                output = reduce_from_tp_region(output)
         return output
 
 
@@ -687,6 +717,22 @@ def _mod_gate(
         output[:, start:stop].add_(update[:, start:stop] * gate[row])
     return output
 
+def _slice_modulation_segments(
+    segments: tuple[tuple[int, int, int], ...],
+    seq_len: int,
+    tp_size: int,
+    tp_rank: int,
+) -> tuple[tuple[int, int, int], ...]:
+    chunk_len = (seq_len + tp_size - 1) // tp_size
+    rank_start = tp_rank * chunk_len
+    rank_end = min(seq_len, rank_start + chunk_len)
+    local: list[tuple[int, int, int]] = []
+    for start, stop, row in segments:
+        s = max(start, rank_start)
+        e = min(stop, rank_end)
+        if s < e:
+            local.append((s - rank_start, e - rank_start, row))
+    return tuple(local)
 
 class DiTBlock(nn.Module):
     def __init__(self, config: MiniMaxH3Config, *, attn_mode: str, split_attn: bool, dtype, device) -> None:
@@ -703,6 +749,7 @@ class DiTBlock(nn.Module):
             dtype=dtype,
             device=device,
             tp_size=config.tp_size,
+            sequence_parallel=config.sequence_parallel
         )
         self.mlp = MLP(
             config.hidden_size,
@@ -710,6 +757,7 @@ class DiTBlock(nn.Module):
             dtype=dtype,
             device=device,
             tp_size=config.tp_size,
+            sequence_parallel=config.sequence_parallel
          )
         self.adaln_proj = AdalnProj(
             config.adaln_in_features,
@@ -727,17 +775,18 @@ class DiTBlock(nn.Module):
         timestep_embeddings: torch.Tensor,
         modulation_segments: tuple[tuple[int, int, int], ...],
         rotation_table: torch.Tensor,
+        sp_unpad_len: int | None = None,
     ) -> torch.Tensor:
         shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = self.adaln_proj(timestep_embeddings)
         normalized = _mod_scale_shift(self.norm1(hidden_states), shift_msa, scale_msa, modulation_segments)
         hidden_states = _mod_gate(
             hidden_states,
-            self.attn(normalized, rotation_table),
+            self.attn(normalized, rotation_table, sp_unpad_len),
             gate_msa,
             modulation_segments,
         )
         normalized = _mod_scale_shift(self.norm2(hidden_states), shift_mlp, scale_mlp, modulation_segments)
-        return _mod_gate(hidden_states, self.mlp(normalized), gate_mlp, modulation_segments)
+        return _mod_gate(hidden_states, self.mlp(normalized, sp_unpad_len), gate_mlp, modulation_segments)
 
 
 class FinalLayer(nn.Module):
@@ -1190,7 +1239,7 @@ class MiniMaxH3Model(nn.Module):
         hidden_states = torch.cat(parts, dim=1)
         if hidden_states.shape[1] != layout.row_count:
             raise RuntimeError("MiniMax-H3 packed residual stream length drifted from its layout")
-
+        del parts, projected_video, projected_audio, text
         timestep_rows = build_timestep_rows(
             layout,
             text_token_tags=text_token_tags,
@@ -1206,6 +1255,22 @@ class MiniMaxH3Model(nn.Module):
             dtype=hidden_states.dtype,
         )
 
+        seq_len = hidden_states.shape[1]
+        if self.config.sequence_parallel:
+            if get_tp_size() != self.config.tp_size:
+                raise RuntimeError(
+                    f"MiniMax-H3 sequence_parallel with tp_size={self.config.tp_size} requires "
+                    f"init_tp({self.config.tp_size}) (got tp_size={get_tp_size()})"
+                )
+            block_segments = _slice_modulation_segments(
+                timestep_rows.block_segments, seq_len, self.config.tp_size, get_tp_rank()
+            )
+            sp_unpad_len: int | None = seq_len
+            hidden_states = scatter_to_sp_region(hidden_states, seq_dim=1)
+        else:
+            block_segments = timestep_rows.block_segments
+            sp_unpad_len = None
+
         for index, block in enumerate(self.blocks):
             if self.blocks_to_swap:
                 self.offloader.wait_for_block(index)
@@ -1218,19 +1283,24 @@ class MiniMaxH3Model(nn.Module):
                     forward_fn,
                     hidden_states,
                     timestep_embeddings,
-                    timestep_rows.block_segments,
+                    block_segments,
                     rotation_table,
+                    sp_unpad_len,
                     use_reentrant=False,
                 )
             else:
                 hidden_states = block(
                     hidden_states,
                     timestep_embeddings,
-                    timestep_rows.block_segments,
+                    block_segments,
                     rotation_table,
+                    sp_unpad_len,
                 )
             if self.blocks_to_swap:
                 self.offloader.submit_move_blocks_forward(self.blocks, index)
+
+        if self.config.sequence_parallel:
+            hidden_states = gather_sp_to_replicated(hidden_states, seq_dim=1, unpad_len=seq_len)
 
         if hidden_states.device != execution_device:
             hidden_states = hidden_states.to(execution_device)
@@ -1403,6 +1473,7 @@ def load_h3_transformer(
     prune_adaln: bool = False,
     tp_size: int | None = None,
     tp_rank: int | None = None,
+    sequence_parallel: bool = False
 ) -> MiniMaxH3Model:
     if dtype != torch.bfloat16:
         raise ValueError("MiniMax-H3 accepts only BF16 transformer checkpoints")
@@ -1429,7 +1500,7 @@ def load_h3_transformer(
     prequantized = has_comfy_quant_tensors(files, disable_numpy_memmap=disable_numpy_memmap)
     use_convrot_int8 = convrot_int8 or prequantized
     config = classify_h3_transformer(files, allow_convrot_int8=use_convrot_int8)
-    config = replace(config, tp_size=resolved_tp_size)
+    config = replace(config, tp_size=resolved_tp_size, sequence_parallel=sequence_parallel)
     prune_hooks: WeightTransformHooks | None = None
     prune_state: dict[str, torch.Tensor] | None = None
     if prune_adaln:
