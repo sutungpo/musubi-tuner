@@ -249,3 +249,59 @@ def gather_from_sp_region(x: torch.Tensor, seq_dim: int = 1, unpad_len: int | No
 
 def reduce_scatter_to_sp_region(x: torch.Tensor, seq_dim: int = 1) -> torch.Tensor:
     return _ReduceScatterToSPRegion.apply(x, seq_dim) if _TP_STATE.size > 1 else x
+
+def _slice_sp_chunk(tensor: torch.Tensor, seq_dim: int) -> tuple[torch.Tensor, int]:
+    tp_size = _TP_STATE.size
+    tp_rank = _TP_STATE.rank
+    seq_dim = seq_dim % tensor.ndim
+    orig_len = tensor.shape[seq_dim]
+    rem = orig_len % tp_size
+    if rem != 0:
+        pad_shape = list(tensor.shape)
+        pad_shape[seq_dim] = tp_size - rem
+        pad = torch.zeros(pad_shape, dtype=tensor.dtype, device=tensor.device)
+        tensor = torch.cat((tensor, pad), dim=seq_dim)
+    chunk_len = tensor.shape[seq_dim] // tp_size
+    # .clone() detaches from the full [B, S, D] storage so it can be freed immediately
+    return tensor.narrow(seq_dim, tp_rank * chunk_len, chunk_len).clone(), orig_len
+
+
+class _ScatterToSPRegion(torch.autograd.Function):
+    """Forward: slice local SP chunk (padded if needed). Backward: all_gather_sequence."""
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, seq_dim: int) -> torch.Tensor:
+        ctx.seq_dim = seq_dim
+        chunk, orig_len = _slice_sp_chunk(x, seq_dim)
+        ctx.orig_len = orig_len
+        return chunk
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        if _TP_STATE.size == 1:
+            return grad_output, None
+        return all_gather_sequence(grad_output, seq_dim=ctx.seq_dim, unpad_len=ctx.orig_len), None
+
+
+class _GatherFromSPToReplicated(torch.autograd.Function):
+    """Forward: all_gather_sequence. Backward: slice local SP chunk (1x grad for replicated consumers)."""
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, seq_dim: int, unpad_len: int | None) -> torch.Tensor:
+        ctx.seq_dim = seq_dim
+        return all_gather_sequence(x, seq_dim=seq_dim, unpad_len=unpad_len)
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        if _TP_STATE.size == 1:
+            return grad_output, None, None
+        chunk, _ = _slice_sp_chunk(grad_output, ctx.seq_dim)
+        return chunk, None, None
+
+
+def scatter_to_sp_region(x: torch.Tensor, seq_dim: int = 1) -> torch.Tensor:
+    return _ScatterToSPRegion.apply(x, seq_dim) if _TP_STATE.size > 1 else x
+
+
+def gather_sp_to_replicated(x: torch.Tensor, seq_dim: int = 1, unpad_len: int | None = None) -> torch.Tensor:
+    return _GatherFromSPToReplicated.apply(x, seq_dim, unpad_len) if _TP_STATE.size > 1 else x
