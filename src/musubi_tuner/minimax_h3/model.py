@@ -19,6 +19,7 @@
 
 from __future__ import annotations
 
+import os
 import json
 import logging
 import math
@@ -282,6 +283,19 @@ def classify_h3_transformer(
     if table_shape != (1025, 8):
         raise ValueError(f"Pruned MiniMax-H3 adaln_t_table must have shape [1025, 8], got {table_shape}")
     config = _published_pruned_h3_config()
+    if os.environ.get("MUSUBI_H3_TEST_ALLOW_PRUNED_LAYERS") == "1":
+        block_indices = sorted(
+            {int(key.split(".")[1]) for key in headers if key.startswith("blocks.") and key.split(".")[1].isdigit()}
+        )
+        if not block_indices or block_indices != list(range(len(block_indices))):
+            raise ValueError(f"Pruned test MiniMax-H3 checkpoint must have contiguous blocks.0..N-1, got {block_indices}")
+        if len(block_indices) != config.num_layers:
+            logger.warning(
+                "MUSUBI_H3_TEST_ALLOW_PRUNED_LAYERS=1: overriding pruned MiniMax-H3 num_layers %d -> %d",
+                config.num_layers,
+                len(block_indices),
+            )
+            config = replace(config, num_layers=len(block_indices))
     for index in range(config.num_layers):
         prefix = f"blocks.{index}.adaln_proj.linear"
         _require_pruned_adaln_header(headers, f"{prefix}.weight", (config.block_adaln_out_features, config.time_embed_dim))
@@ -403,7 +417,7 @@ def build_tp_slice_hooks(tp_size: int, tp_rank: int) -> WeightTransformHooks | N
             sliced = tensor.reshape(2, tp_size, -1, *tensor.shape[1:])[:, tp_rank].reshape(-1, *tensor.shape[1:])
             return [key], [sliced.clone(memory_format=torch.contiguous_format)]
 
-        if submodule in {"attn.out_proj", "mlp.fc2"} and (suffix == "weight" or is_scale):
+        if submodule in {"attn.out_proj", "mlp.fc2"} and suffix == "weight":
             if tensor is None:
                 return [key], None
             if is_scale and tensor.numel() == 1:
