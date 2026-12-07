@@ -1,7 +1,11 @@
 # Unified attention function supporting various implementations
 
 from dataclasses import dataclass
+import os
+import warnings
 import torch
+import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint as _ckpt
 from typing import Optional, Union
 
 try:
@@ -30,6 +34,131 @@ try:
     import xformers.ops as xops
 except ImportError:
     xops = None
+
+
+# ---------------------------------------------------------------------------------------------
+# Memory-saving SDPA for pre-Ampere GPUs (T4 / V100 / RTX 20xx, sm < 80).
+#
+# On these GPUs PyTorch's fused SDPA kernels reject bfloat16, so SDPA silently falls back to the
+# "math" kernel, which materializes the full [B, H, S, S] score matrix (20+ GiB at S ~ 14k).
+#   1) Preferred: run the memory-efficient (tiled, O(S) memory) kernel in float16. Inputs are clamped
+#      to the fp16 range first (bf16 has fp32 range, fp16 does not), the output is cast back to bf16.
+#      V is NOT rescaled: the output is a convex combination of V rows, so it cannot overflow if V
+#      fits, and rescaling would shrink backward gradients into fp16 underflow territory.
+#   2) Fallback: query-chunked attention, each chunk wrapped in activation checkpointing so only one
+#      [B, H, chunk, S] block is alive at a time (forward and backward).
+# Optional Triton-Turing path (tried first): set MUSUBI_TRITON_TURING=1. Uses a Triton FlashAttention-2
+# fwd+bwd kernel (triton_attention.py, next to this file; needs the Triton-Turing fork). It self-tests on first use and
+# falls back to the paths below if unavailable, if a mask/dropout is used, or if head_dim is unsupported.
+# Env vars: MUSUBI_T4_FP16_SDPA=0 disables the fp16 path, MUSUBI_SDPA_CHUNK=<int> sets the chunk size
+# (default 2048 query tokens), MUSUBI_SDPA_CHUNK=0 disables chunking.
+# ---------------------------------------------------------------------------------------------
+_T4_FP16_SDPA = os.environ.get("MUSUBI_T4_FP16_SDPA", "1") != "0"
+_SDPA_CHUNK = int(os.environ.get("MUSUBI_SDPA_CHUNK", "2048"))
+_FP16_LIMIT = 60000.0
+_pre_ampere_cache = {}
+_USE_TRITON_TURING = os.environ.get("MUSUBI_TRITON_TURING", "0") == "1"
+_triton_mod = None
+_triton_failed = False
+
+try:
+    from torch.nn.attention import sdpa_kernel as _sdpa_kernel, SDPBackend as _SDPBackend
+except ImportError:  # torch < 2.3
+    _sdpa_kernel = None
+    _SDPBackend = None
+
+
+def _is_pre_ampere_bf16(q: torch.Tensor) -> bool:
+    if q.dtype != torch.bfloat16 or not q.is_cuda:
+        return False
+    idx = q.device.index if q.device.index is not None else torch.cuda.current_device()
+    if idx not in _pre_ampere_cache:
+        _pre_ampere_cache[idx] = torch.cuda.get_device_capability(idx) < (8, 0)
+    return _pre_ampere_cache[idx]
+
+
+def _try_triton_turing(q, k, v):
+    global _triton_mod, _triton_failed
+    if _triton_failed:
+        return None
+    try:
+        if _triton_mod is None:
+            try:
+                from . import triton_attention as _m
+            except ImportError:
+                import triton_attention as _m
+            _triton_mod = _m
+        if not _triton_mod.triton_turing_supported(q, k, v):
+            return None
+        return _triton_mod.triton_turing_attention(q, k, v)
+    except Exception as e:
+        if "out of memory" in str(e).lower():
+            raise
+        _triton_failed = True
+        warnings.warn(f"[attention] Triton-Turing path disabled: {e!r}")
+        return None
+
+
+def _sdpa_fp16_efficient(q, k, v, attn_mask, dropout_p):
+    qh = q.clamp(-_FP16_LIMIT, _FP16_LIMIT).to(torch.float16)
+    kh = k.clamp(-_FP16_LIMIT, _FP16_LIMIT).to(torch.float16)
+    vh = v.clamp(-_FP16_LIMIT, _FP16_LIMIT).to(torch.float16)
+    mask = attn_mask
+    if mask is not None and mask.dtype != torch.bool:
+        mask = mask.clamp(min=-_FP16_LIMIT).to(torch.float16)  # -inf/bf16-min -> finite, avoids NaN rows
+    if _sdpa_kernel is not None:
+        with _sdpa_kernel(_SDPBackend.EFFICIENT_ATTENTION):
+            out = F.scaled_dot_product_attention(qh, kh, vh, attn_mask=mask, dropout_p=dropout_p)
+    else:
+        with torch.backends.cuda.sdp_kernel(enable_flash=False, enable_math=False, enable_mem_efficient=True):
+            out = F.scaled_dot_product_attention(qh, kh, vh, attn_mask=mask, dropout_p=dropout_p)
+    return out.to(q.dtype)
+
+
+def _sdpa_chunk_fn(qc, k, v, mask, dropout_p):
+    return F.scaled_dot_product_attention(qc, k, v, attn_mask=mask, dropout_p=dropout_p)
+
+
+def _sdpa_chunked(q, k, v, attn_mask, dropout_p, chunk):
+    # q, k, v: [B, H, L, D]. Splits over query tokens; math kernel only sees [B, H, chunk, S].
+    Lq = q.shape[-2]
+    use_ckpt = torch.is_grad_enabled() and (q.requires_grad or k.requires_grad or v.requires_grad)
+    outs = []
+    for s in range(0, Lq, chunk):
+        e = min(s + chunk, Lq)
+        m = attn_mask
+        if m is not None and m.dim() >= 2 and m.shape[-2] == Lq:
+            m = m[..., s:e, :]
+        qc = q[..., s:e, :]
+        if use_ckpt:
+            o = _ckpt(_sdpa_chunk_fn, qc, k, v, m, dropout_p, use_reentrant=False)
+        else:
+            o = _sdpa_chunk_fn(qc, k, v, m, dropout_p)
+        outs.append(o)
+    return outs[0] if len(outs) == 1 else torch.cat(outs, dim=-2)
+
+
+def sdpa(q, k, v, attn_mask=None, dropout_p=0.0):
+    """Drop-in for F.scaled_dot_product_attention on [B, H, L, D] tensors, memory-safe on T4."""
+    if not _is_pre_ampere_bf16(q):
+        return F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, dropout_p=dropout_p)
+
+    if _USE_TRITON_TURING and attn_mask is None and dropout_p == 0.0:
+        out = _try_triton_turing(q, k, v)
+        if out is not None:
+            return out
+
+    if _T4_FP16_SDPA:
+        try:
+            return _sdpa_fp16_efficient(q, k, v, attn_mask, dropout_p)
+        except RuntimeError as e:
+            if "out of memory" in str(e).lower():
+                raise
+            # kernel constraints not met (alignment, mask shape, ...) -> chunked fallback below
+
+    if _SDPA_CHUNK > 0 and q.shape[-2] > _SDPA_CHUNK:
+        return _sdpa_chunked(q, k, v, attn_mask, dropout_p, _SDPA_CHUNK)
+    return F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, dropout_p=dropout_p)
 
 
 @dataclass
@@ -191,7 +320,7 @@ def attention(
                     g = qi.shape[1] // ki.shape[1]  # [B, H, L, D] -> heads at dim 1
                     ki = ki.repeat_interleave(g, dim=1)
                     vi = vi.repeat_interleave(g, dim=1)
-                x_i = torch.nn.functional.scaled_dot_product_attention(qi, ki, vi, dropout_p=drop_rate)
+                x_i = sdpa(qi, ki, vi, dropout_p=drop_rate)
                 q[i] = None
                 k[i] = None
                 v[i] = None
@@ -204,7 +333,7 @@ def attention(
                 g = q.shape[1] // k.shape[1]  # [B, H, L, D] -> heads at dim 1
                 k = k.repeat_interleave(g, dim=1)
                 v = v.repeat_interleave(g, dim=1)
-            x = torch.nn.functional.scaled_dot_product_attention(q, k, v, attn_mask=attn_params.attention_mask, dropout_p=drop_rate)
+            x = sdpa(q, k, v, attn_mask=attn_params.attention_mask, dropout_p=drop_rate)
             q, k, v = None, None, None
 
     elif attn_params.attn_mode == "xformers":
