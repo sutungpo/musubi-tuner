@@ -1313,11 +1313,11 @@ class MiniMaxH3Model(nn.Module):
             if self.blocks_to_swap:
                 self.offloader.submit_move_blocks_forward(self.blocks, index)
 
-        if self.config.sequence_parallel:
-            hidden_states = gather_sp_to_replicated(hidden_states, seq_dim=1, unpad_len=seq_len)
-
         if hidden_states.device != execution_device:
             hidden_states = hidden_states.to(execution_device)
+
+        if self.config.sequence_parallel:
+            hidden_states = gather_sp_to_replicated(hidden_states, seq_dim=1, unpad_len=seq_len)
 
         video_rows, audio_rows = self.final_layer(
             hidden_states,
