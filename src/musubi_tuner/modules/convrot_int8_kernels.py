@@ -181,6 +181,54 @@ def dequantize_int8_convrot_weight(q: torch.Tensor, scale: torch.Tensor, group_s
 
 if HAS_TRITON:
 
+    # -----------------------------------------------------------------------------------------
+    # Autotune configs for the INT8 GEMMs.
+    # The defaults below are sized for Ampere+ (e.g. 128x256x64 with 3-4 stages needs > 64 KB of shared
+    # memory). Turing (T4, sm75) has only 64 KB per CTA, so on pre-Ampere GPUs we use a config set derived
+    # from the Triton-Turing tutorial 12-turing-integer-matmul.py: (BLOCK_M + BLOCK_N) * BLOCK_K * stages
+    # bytes must fit in 64 KB. Same kernels, same math; only the tile shapes differ. The autotuner still picks
+    # the fastest at runtime. Set MUSUBI_INT8_T4_CONFIGS=0 to force the default list.
+    # -----------------------------------------------------------------------------------------
+    def _int8_gemm_configs():
+        default = [
+            triton.Config({"block_m": 128, "block_n": 256, "block_k": 64, "group_size_m": 8}, num_stages=3, num_warps=8),
+            triton.Config({"block_m": 64, "block_n": 256, "block_k": 32, "group_size_m": 8}, num_stages=4, num_warps=4),
+            triton.Config({"block_m": 128, "block_n": 128, "block_k": 32, "group_size_m": 8}, num_stages=4, num_warps=4),
+            triton.Config({"block_m": 128, "block_n": 64, "block_k": 32, "group_size_m": 8}, num_stages=4, num_warps=4),
+            triton.Config({"block_m": 64, "block_n": 128, "block_k": 32, "group_size_m": 8}, num_stages=4, num_warps=4),
+            triton.Config({"block_m": 128, "block_n": 32, "block_k": 32, "group_size_m": 8}, num_stages=4, num_warps=4),
+        ]
+        try:
+            import os
+
+            if os.environ.get("MUSUBI_INT8_T4_CONFIGS", "1") == "0":
+                return default
+            if not (torch.cuda.is_available() and torch.cuda.get_device_capability() < (8, 0)):
+                return default
+        except Exception:
+            return default
+        turing = []
+        # (block_m, block_n, block_k, num_stages, num_warps)
+        for bm, bn, bk, st, nw in [
+            (128, 128, 32, 3, 4),
+            (128, 128, 64, 2, 4),
+            (128, 128, 64, 3, 8),
+            (128, 64, 64, 3, 4),
+            (64, 128, 64, 3, 4),
+            (128, 64, 32, 3, 4),
+            (64, 128, 32, 3, 4),
+            (64, 64, 64, 3, 4),
+            (128, 128, 32, 2, 8),
+            (64, 256, 32, 3, 4),
+            (256, 64, 32, 3, 4),
+            (128, 32, 64, 3, 4),
+        ]:
+            if (bm + bn) * bk * st <= 64 * 1024:  # int8: 1 byte/element
+                turing.append(triton.Config({"block_m": bm, "block_n": bn, "block_k": bk, "group_size_m": 8}, num_stages=st, num_warps=nw))
+        return turing
+
+    _INT8_GEMM_CONFIGS = _int8_gemm_configs()
+
     @triton.jit
     def _quantize_rowwise_kernel(
         x_ptr,  # Input pointer (FP16/BF16)
@@ -258,14 +306,7 @@ if HAS_TRITON:
         return y, s
 
     @triton.autotune(
-        configs=[
-            triton.Config({"block_m": 128, "block_n": 256, "block_k": 64, "group_size_m": 8}, num_stages=3, num_warps=8),
-            triton.Config({"block_m": 64, "block_n": 256, "block_k": 32, "group_size_m": 8}, num_stages=4, num_warps=4),
-            triton.Config({"block_m": 128, "block_n": 128, "block_k": 32, "group_size_m": 8}, num_stages=4, num_warps=4),
-            triton.Config({"block_m": 128, "block_n": 64, "block_k": 32, "group_size_m": 8}, num_stages=4, num_warps=4),
-            triton.Config({"block_m": 64, "block_n": 128, "block_k": 32, "group_size_m": 8}, num_stages=4, num_warps=4),
-            triton.Config({"block_m": 128, "block_n": 32, "block_k": 32, "group_size_m": 8}, num_stages=4, num_warps=4),
-        ],
+        configs=_INT8_GEMM_CONFIGS,
         key=["m", "n", "k"],
     )
     @triton.jit
@@ -354,14 +395,7 @@ if HAS_TRITON:
         tl.store(c_ptrs, c, mask=c_mask)
 
     @triton.autotune(
-        configs=[
-            triton.Config({"block_m": 128, "block_n": 256, "block_k": 64, "group_size_m": 8}, num_stages=3, num_warps=8),
-            triton.Config({"block_m": 64, "block_n": 256, "block_k": 32, "group_size_m": 8}, num_stages=4, num_warps=4),
-            triton.Config({"block_m": 128, "block_n": 128, "block_k": 32, "group_size_m": 8}, num_stages=4, num_warps=4),
-            triton.Config({"block_m": 128, "block_n": 64, "block_k": 32, "group_size_m": 8}, num_stages=4, num_warps=4),
-            triton.Config({"block_m": 64, "block_n": 128, "block_k": 32, "group_size_m": 8}, num_stages=4, num_warps=4),
-            triton.Config({"block_m": 128, "block_n": 32, "block_k": 32, "group_size_m": 8}, num_stages=4, num_warps=4),
-        ],
+        configs=_INT8_GEMM_CONFIGS,
         key=["m", "n", "k"],
     )
     @triton.jit
