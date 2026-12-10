@@ -156,6 +156,8 @@ class NetworkTrainer:
         self.vae_frame_stride = 4  # legacy frame-grid fallback; some architectures set 1 or use a custom formula
         self.default_discrete_flow_shift = 14.5  # default value for discrete flow shift for all models TODO may be None is better
         self._tp_dl_generator: Optional[torch.Generator] = None
+        self._tp_dl_seed: Optional[int] = None
+        self._tp_datasets = ()
         self._tp_resume_state: Optional[dict] = None
 
     # TODO 他のスクリプトと共通化する
@@ -605,12 +607,12 @@ class NetworkTrainer:
         global_step: int,
         resume_epoch: int,
         resume_skip_batches: int,
-        dl_generator_state: Optional[torch.Tensor],
         loss_recorder: train_utils.LossRecorder,
         last_sampled_step: Optional[int],
     ) -> None:
         tp_rank = get_tp_rank()
         unwrapped_network = accelerator.unwrap_model(network)
+        dl_seed = self._tp_dl_seed if self._tp_dl_seed is not None else int(args.seed)
         payload = {
             "tp_size": get_tp_size(),
             "tp_rank": tp_rank,
@@ -625,8 +627,9 @@ class NetworkTrainer:
                 "python": random.getstate(),
                 "numpy": np.random.get_state(),
             },
-            "dl_generator_state": dl_generator_state.cpu().clone() if dl_generator_state is not None else None,
             "trainer_state": {
+                "seed": int(dl_seed),
+                "dataset_seeds": [getattr(ds, "seed", None) for ds in self._tp_datasets],
                 "global_step": int(global_step),
                 "resume_epoch": int(resume_epoch),
                 "resume_skip_batches": int(resume_skip_batches),
@@ -663,6 +666,14 @@ class NetworkTrainer:
             accelerator.scaler.load_state_dict(payload["scaler"])
 
         ts = payload["trainer_state"]
+        if ts.get("seed") is not None:
+            self._tp_dl_seed = int(ts["seed"])
+        saved_ds_seeds = ts.get("dataset_seeds")
+        if saved_ds_seeds and len(saved_ds_seeds) == len(self._tp_datasets):
+            for ds, saved_seed in zip(self._tp_datasets, saved_ds_seeds):
+                if saved_seed is not None and hasattr(ds, "seed"):
+                    ds.seed = int(saved_seed)
+
         self.timestep_range_pool = list(ts.get("timestep_range_pool", []))
         self.load_extra_state_dict(ts.get("extra", {}))
         self._tp_resume_state = {
@@ -672,16 +683,14 @@ class NetworkTrainer:
             "loss_list": list(ts.get("loss_list", [])),
             "loss_total": float(ts.get("loss_total", 0.0)),
             "last_sampled_step": ts.get("last_sampled_step"),
-            "dl_generator_state": payload.get("dl_generator_state"),
             "rng_state": payload.get("rng_state"),
         }
         accelerator.wait_for_everyone()
 
-    def _tp_next_cursor(self, epoch: int, step: int, num_batches: int, epoch_dl_gen_state):
+    def _tp_next_cursor(self, epoch: int, step: int, num_batches: int):
         if step + 1 >= num_batches:
-            dl_state = self._tp_dl_generator.get_state().clone() if self._tp_dl_generator is not None else None
-            return epoch + 1, 0, dl_state
-        return epoch, step + 1, epoch_dl_gen_state
+            return epoch + 1, 0
+        return epoch, step + 1
     
     def get_bucketed_timestep(self) -> float:
         if self.num_timestep_buckets is None or self.num_timestep_buckets <= 1:
@@ -1675,6 +1684,14 @@ class NetworkTrainer:
         session_id, training_started_at = self._init_session(args)
         train_dataset_group, collator, current_epoch = self._build_dataset(args)
         accelerator, weight_dtype, dit_dtype, dit_weight_dtype, vae_dtype = self._prepare_accelerator_and_dtypes(args)
+        self._tp_datasets = tuple(train_dataset_group.datasets)
+        if self.is_tp_enabled:
+            for ds in self._tp_datasets:
+                ds_seed = getattr(ds, "seed", None)
+                if ds_seed is not None:
+                    seed_t = torch.tensor([int(ds_seed)], dtype=torch.int64, device=accelerator.device)
+                    tp_broadcast(seed_t, src=0)
+                    ds.seed = int(seed_t.item())
         sample_parameters, sample_resources = self.prepare_sampling(args, accelerator, vae_dtype)
         transformer = self._load_dit_and_swap(args, accelerator, dit_weight_dtype)
         # the network factories take a LyCORIS-compatible vae argument; the sampling
@@ -2404,7 +2421,8 @@ class NetworkTrainer:
 
         optimizer_train_fn()  # Set training mode
 
-        r_epoch, r_skip, r_dl = epoch_to_start, skip_batches, pending_dl_gen_state
+        r_epoch, r_skip = epoch_to_start, skip_batches
+        dl_seed = self._tp_dl_seed if self._tp_dl_seed is not None else int(args.seed)
 
         for epoch in range(epoch_to_start, num_train_epochs):
             if global_step >= args.max_train_steps:
@@ -2417,12 +2435,7 @@ class NetworkTrainer:
             accelerator.unwrap_model(network).on_epoch_start(transformer)
 
             if self._tp_dl_generator is not None:
-                if pending_dl_gen_state is not None:
-                    self._tp_dl_generator.set_state(pending_dl_gen_state)
-                    pending_dl_gen_state = None
-                epoch_dl_gen_state = self._tp_dl_generator.get_state().clone()
-            else:
-                epoch_dl_gen_state = None
+                self._tp_dl_generator.manual_seed(dl_seed + epoch)
 
             epoch_skip = skip_batches if epoch == epoch_to_start else 0
             skip_batches = 0
@@ -2549,7 +2562,6 @@ class NetworkTrainer:
                                             global_step=global_step,
                                             resume_epoch=sw_e,
                                             resume_skip_batches=sw_s,
-                                            dl_generator_state=sw_dl,
                                             loss_recorder=loss_recorder,
                                             last_sampled_step=last_sampled_step,
                                         ),
@@ -2635,7 +2647,6 @@ class NetworkTrainer:
                                 global_step=global_step,
                                 resume_epoch=r_epoch,
                                 resume_skip_batches=r_skip,
-                                dl_generator_state=r_dl,
                                 loss_recorder=loss_recorder,
                                 last_sampled_step=last_sampled_step,
                             ),
@@ -2678,7 +2689,6 @@ class NetworkTrainer:
                         global_step=global_step,
                         resume_epoch=r_epoch,
                         resume_skip_batches=r_skip,
-                        dl_generator_state=r_dl,
                         loss_recorder=loss_recorder,
                         last_sampled_step=last_sampled_step,
                     ),
