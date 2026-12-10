@@ -1754,6 +1754,15 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             logs["loss/teaching" if conditioned else "loss/anchor"] = total_loss.detach()
         return total_loss, _scalar_logs(logs)
 
+    def get_extra_state_dict(self) -> dict:
+        return {
+            "audio_items_seen": self._audio_items_seen,
+            "audio_supervised_seen": self._audio_supervised_seen,
+        }
+
+    def load_extra_state_dict(self, state: dict) -> None:
+        self._audio_items_seen = int(state.get("audio_items_seen", 0))
+        self._audio_supervised_seen = int(state.get("audio_supervised_seen", 0))
 
 def minimax_h3_setup_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     parser.set_defaults(

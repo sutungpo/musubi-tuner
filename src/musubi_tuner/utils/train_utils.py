@@ -2,7 +2,7 @@ import argparse
 import logging
 import os
 import shutil
-from typing import Callable
+from typing import Callable, Optional
 
 import accelerate
 import torch
@@ -129,65 +129,96 @@ def get_remove_step_no(args: argparse.Namespace, step_no: int):
     return remove_step_no
 
 
-def save_and_remove_state_on_epoch_end(args: argparse.Namespace, accelerator: accelerate.Accelerator, epoch_no: int):
+def _save_state_dir(
+    accelerator: accelerate.Accelerator,
+    state_dir: str,
+    save_state_fn: Optional[Callable[[str], None]] = None,
+):
+    if save_state_fn is not None:
+        if accelerator.is_main_process:
+            os.makedirs(state_dir, exist_ok=True)
+        accelerator.wait_for_everyone()
+        save_state_fn(state_dir)
+        accelerator.wait_for_everyone()
+    else:
+        os.makedirs(os.path.dirname(state_dir), exist_ok=True)
+        accelerator.save_state(state_dir)
+
+def save_and_remove_state_on_epoch_end(
+    args: argparse.Namespace,
+    accelerator: accelerate.Accelerator,
+    epoch_no: int,
+    save_state_fn: Optional[Callable[[str], None]] = None,
+):
     model_name = args.output_name
 
-    logger.info("")
-    logger.info(f"saving state at epoch {epoch_no}")
-    os.makedirs(args.output_dir, exist_ok=True)
+    if accelerator.is_main_process:
+        logger.info("")
+        logger.info(f"saving state at epoch {epoch_no}")
 
     state_dir = os.path.join(args.output_dir, EPOCH_STATE_NAME.format(model_name, epoch_no))
-    accelerator.save_state(state_dir)
-    if args.save_state_to_huggingface:
-        logger.info("uploading state to huggingface.")
-        huggingface_utils.upload(args, state_dir, "/" + EPOCH_STATE_NAME.format(model_name, epoch_no))
+    _save_state_dir(accelerator, state_dir, save_state_fn)
 
-    last_n_epochs = args.save_last_n_epochs_state if args.save_last_n_epochs_state else args.save_last_n_epochs
-    if last_n_epochs is not None:
-        remove_epoch_no = epoch_no - args.save_every_n_epochs * last_n_epochs
-        state_dir_old = os.path.join(args.output_dir, EPOCH_STATE_NAME.format(model_name, remove_epoch_no))
-        if os.path.exists(state_dir_old):
-            logger.info(f"removing old state: {state_dir_old}")
-            shutil.rmtree(state_dir_old)
+    if accelerator.is_main_process:
+        if args.save_state_to_huggingface:
+            logger.info("uploading state to huggingface.")
+            huggingface_utils.upload(args, state_dir, "/" + EPOCH_STATE_NAME.format(model_name, epoch_no))
 
-
-def save_and_remove_state_stepwise(args: argparse.Namespace, accelerator: accelerate.Accelerator, step_no: int):
-    model_name = args.output_name
-
-    logger.info("")
-    logger.info(f"saving state at step {step_no}")
-    os.makedirs(args.output_dir, exist_ok=True)
-
-    state_dir = os.path.join(args.output_dir, STEP_STATE_NAME.format(model_name, step_no))
-    accelerator.save_state(state_dir)
-    if args.save_state_to_huggingface:
-        logger.info("uploading state to huggingface.")
-        huggingface_utils.upload(args, state_dir, "/" + STEP_STATE_NAME.format(model_name, step_no))
-
-    last_n_steps = args.save_last_n_steps_state if args.save_last_n_steps_state else args.save_last_n_steps
-    if last_n_steps is not None:
-        # last_n_steps前のstep_noから、save_every_n_stepsの倍数のstep_noを計算して削除する
-        remove_step_no = step_no - last_n_steps - 1
-        remove_step_no = remove_step_no - (remove_step_no % args.save_every_n_steps)
-
-        if remove_step_no > 0:
-            state_dir_old = os.path.join(args.output_dir, STEP_STATE_NAME.format(model_name, remove_step_no))
+        last_n_epochs = args.save_last_n_epochs_state if args.save_last_n_epochs_state else args.save_last_n_epochs
+        if last_n_epochs is not None:
+            remove_epoch_no = epoch_no - args.save_every_n_epochs * last_n_epochs
+            state_dir_old = os.path.join(args.output_dir, EPOCH_STATE_NAME.format(model_name, remove_epoch_no))
             if os.path.exists(state_dir_old):
                 logger.info(f"removing old state: {state_dir_old}")
                 shutil.rmtree(state_dir_old)
 
-
-def save_state_on_train_end(args: argparse.Namespace, accelerator: accelerate.Accelerator):
+def save_and_remove_state_stepwise(
+    args: argparse.Namespace,
+    accelerator: accelerate.Accelerator,
+    step_no: int,
+    save_state_fn: Optional[Callable[[str], None]] = None,
+):
     model_name = args.output_name
 
-    logger.info("")
-    logger.info("saving last state.")
-    os.makedirs(args.output_dir, exist_ok=True)
+    if accelerator.is_main_process:
+        logger.info("")
+        logger.info(f"saving state at step {step_no}")
+
+    state_dir = os.path.join(args.output_dir, STEP_STATE_NAME.format(model_name, step_no))
+    _save_state_dir(accelerator, state_dir, save_state_fn)
+
+    if accelerator.is_main_process:
+        if args.save_state_to_huggingface:
+            logger.info("uploading state to huggingface.")
+            huggingface_utils.upload(args, state_dir, "/" + STEP_STATE_NAME.format(model_name, step_no))
+
+        last_n_steps = args.save_last_n_steps_state if args.save_last_n_steps_state else args.save_last_n_steps
+        if last_n_steps is not None:
+            # last_n_steps前のstep_noから、save_every_n_stepsの倍数のstep_noを計算して削除する
+            remove_step_no = step_no - last_n_steps - 1
+            remove_step_no = remove_step_no - (remove_step_no % args.save_every_n_steps)
+
+            if remove_step_no > 0:
+                state_dir_old = os.path.join(args.output_dir, STEP_STATE_NAME.format(model_name, remove_step_no))
+                if os.path.exists(state_dir_old):
+                    logger.info(f"removing old state: {state_dir_old}")
+                    shutil.rmtree(state_dir_old)
+
+def save_state_on_train_end(
+    args: argparse.Namespace,
+    accelerator: accelerate.Accelerator,
+    save_state_fn: Optional[Callable[[str], None]] = None,
+):
+    model_name = args.output_name
+
+    if accelerator.is_main_process:
+        logger.info("")
+        logger.info("saving last state.")
 
     state_dir = os.path.join(args.output_dir, LAST_STATE_NAME.format(model_name))
-    accelerator.save_state(state_dir)
+    _save_state_dir(accelerator, state_dir, save_state_fn)
 
-    if args.save_state_to_huggingface:
+    if accelerator.is_main_process and args.save_state_to_huggingface:
         logger.info("uploading last state to huggingface.")
         huggingface_utils.upload(args, state_dir, "/" + LAST_STATE_NAME.format(model_name))
 
