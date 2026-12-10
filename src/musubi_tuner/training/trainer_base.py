@@ -2661,7 +2661,6 @@ class NetworkTrainer:
 
         unwrapped_network_for_save = accelerator.unwrap_model(network) if is_main_process else network
 
-        accelerator.end_training()
         optimizer_eval_fn()
 
         if args.save_state or args.save_state_on_train_end:
@@ -2686,6 +2685,8 @@ class NetworkTrainer:
                 )
             elif is_main_process:
                 train_utils.save_state_on_train_end(args, accelerator)
+
+        accelerator.end_training()
 
         if is_main_process:
             ckpt_name = train_utils.get_last_ckpt_name(args.output_name)
