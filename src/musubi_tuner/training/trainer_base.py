@@ -2188,9 +2188,6 @@ class NetworkTrainer:
         num_update_steps_per_epoch = math.ceil(len(train_dataloader) / args.gradient_accumulation_steps)
         num_train_epochs = math.ceil(args.max_train_steps / num_update_steps_per_epoch)
 
-        # 学習する
-        # total_batch_size = args.train_batch_size * accelerator.num_processes * args.gradient_accumulation_steps
-
         accelerator.print("running training / 学習開始")
         accelerator.print(f"  num train items / 学習画像、動画数: {train_dataset_group.num_train_items}")
         accelerator.print(f"  num batches per epoch / 1epochのバッチ数: {len(train_dataloader)}")
@@ -2198,7 +2195,6 @@ class NetworkTrainer:
         accelerator.print(
             f"  batch size per device / バッチサイズ: {', '.join([str(d.batch_size) for d in train_dataset_group.datasets])}"
         )
-        # accelerator.print(f"  total train batch size (with parallel & distributed & accumulation) / 総バッチサイズ（並列学習、勾配合計含む）: {total_batch_size}")
         accelerator.print(f"  gradient accumulation steps / 勾配を合計するステップ数 = {args.gradient_accumulation_steps}")
         accelerator.print(f"  total optimization steps / 学習ステップ数: {args.max_train_steps}")
 
@@ -2209,10 +2205,9 @@ class NetworkTrainer:
                 key, value = net_arg.split("=")
                 net_kwargs[key] = value
 
-        # TODO refactor metadata creation and move to util
         metadata = {
-            "ss_session_id": session_id,  # random integer indicating which group of epochs the model came from
-            "ss_training_started_at": training_started_at,  # unix timestamp
+            "ss_session_id": session_id,
+            "ss_training_started_at": training_started_at,
             "ss_output_name": args.output_name,
             "ss_learning_rate": args.learning_rate,
             "ss_num_train_items": train_dataset_group.num_train_items,
@@ -2228,10 +2223,10 @@ class NetworkTrainer:
             SS_METADATA_KEY_NETWORK_MODULE: args.network_module,
             SS_METADATA_KEY_NETWORK_DIM: args.network_dim,
             SS_METADATA_KEY_NETWORK_ALPHA: args.network_alpha,
-            "ss_network_dropout": args.network_dropout,  # some networks may not have dropout
+            "ss_network_dropout": args.network_dropout,
             "ss_mixed_precision": args.mixed_precision,
             "ss_seed": args.seed,
-            "ss_training_comment": args.training_comment,  # will not be updated after training
+            "ss_training_comment": args.training_comment,
             "ss_optimizer": optimizer_name + (f"({optimizer_args})" if len(optimizer_args) > 0 else ""),
             "ss_max_grad_norm": args.max_grad_norm,
             "ss_fp8_base": bool(args.fp8_base),
@@ -2255,11 +2250,9 @@ class NetworkTrainer:
 
         metadata["ss_datasets"] = json.dumps(datasets_metadata)
 
-        # add extra args
         if args.network_args:
             metadata[SS_METADATA_KEY_NETWORK_ARGS] = json.dumps(net_kwargs)
 
-        # model name and hash
         if args.dit is not None:
             logger.info(f"set DiT model name for metadata: {args.dit}")
             sd_model_name = args.dit
@@ -2276,7 +2269,6 @@ class NetworkTrainer:
 
         metadata = {k: str(v) for k, v in metadata.items()}
 
-        # make minimum metadata for filtering
         minimum_metadata = {}
         for key in SS_METADATA_MINIMUM_KEYS:
             if key in metadata:
@@ -2298,7 +2290,6 @@ class NetworkTrainer:
         global_step = 0
         last_sampled_step = None
         skip_batches = 0
-        pending_dl_gen_state = None
         pending_rng_state = None
         noise_scheduler = FlowMatchDiscreteScheduler(shift=args.discrete_flow_shift, reverse=True, solver="euler")
 
@@ -2308,7 +2299,6 @@ class NetworkTrainer:
             global_step = self._tp_resume_state["global_step"]
             last_sampled_step = self._tp_resume_state["last_sampled_step"]
             skip_batches = self._tp_resume_state["resume_skip_batches"]
-            pending_dl_gen_state = self._tp_resume_state["dl_generator_state"]
             pending_rng_state = self._tp_resume_state["rng_state"]
             loss_recorder.loss_list = self._tp_resume_state["loss_list"]
             loss_recorder.loss_total = self._tp_resume_state["loss_total"]
@@ -2325,7 +2315,6 @@ class NetworkTrainer:
         num_batches_per_epoch = len(train_dataloader)
         del train_dataset_group
 
-        # function for saving/removing
         save_dtype = train_utils.resolve_save_dtype(
             args.save_precision, getattr(args, "full_fp16", False), getattr(args, "full_bf16", False)
         )
@@ -2342,8 +2331,6 @@ class NetworkTrainer:
             metadata["ss_training_finished_at"] = str(time.time())
             metadata["ss_steps"] = str(steps)
             metadata["ss_epoch"] = str(epoch_no)
-            # re-evaluated per save so values observed during training (rather than
-            # fixed at startup) are stored current
             metadata.update({k: str(v) for k, v in self.extra_metadata(args).items()})
 
             metadata_to_save = minimum_metadata if args.no_metadata else metadata
@@ -2405,12 +2392,8 @@ class NetworkTrainer:
             _do_sample(0, global_step)
             optimizer_train_fn()
         if global_step == 0 and len(accelerator.trackers) > 0:
-            # log empty object to commit the sample images to wandb
             accelerator.log({}, step=0)
 
-        # training loop
-
-        # log device and dtype for each model
         unwrapped_transformer = accelerator.unwrap_model(transformer)
         first_param = next(iter(unwrapped_transformer.parameters()), None)
         logger.info(
@@ -2419,7 +2402,7 @@ class NetworkTrainer:
 
         clean_memory_on_device(accelerator.device)
 
-        optimizer_train_fn()  # Set training mode
+        optimizer_train_fn()
 
         r_epoch, r_skip = epoch_to_start, skip_batches
         dl_seed = self._tp_dl_seed if self._tp_dl_seed is not None else int(args.seed)
@@ -2455,8 +2438,6 @@ class NetworkTrainer:
                         np.random.set_state(pending_rng_state["numpy"])
                     pending_rng_state = None
 
-                # torch.compiler.cudagraph_mark_step_begin() # for cudagraphs
-
                 latents = batch["latents"]
                 if self.is_tp_enabled:
                     latents = latents.to(accelerator.device)
@@ -2466,7 +2447,6 @@ class NetworkTrainer:
 
                     latents = self.scale_shift_latents(latents)
 
-                    # Sample noise that we'll add to the latents
                     noise = torch.randn_like(latents)
 
                     loss, loss_metrics = self.process_batch(
@@ -2495,7 +2475,6 @@ class NetworkTrainer:
                                 params_to_clip = accelerator.unwrap_model(network).get_trainable_params()
                                 self.clip_tp_grad_norm_(params_to_clip, args.max_grad_norm)
                         else:
-                            # self.all_reduce_network(accelerator, network)  # sync DDP grad manually
                             state = accelerate.PartialState()
                             if state.distributed_type != accelerate.DistributedType.NO:
                                 for param in network.parameters():
@@ -2522,12 +2501,10 @@ class NetworkTrainer:
                 else:
                     keys_scaled, mean_norm, maximum_norm = None, None, None
 
-                # Checks if the accelerator has performed an optimization step behind the scenes
                 if accelerator.sync_gradients:
                     progress_bar.update(1)
                     global_step += 1
 
-                    # to avoid calling optimizer_eval_fn() too frequently, we call it only when we need to sample images or save the model
                     should_sampling = should_sample_images(args, global_step, epoch=None)
                     should_saving = args.save_every_n_steps is not None and global_step % args.save_every_n_steps == 0
 
@@ -2547,7 +2524,7 @@ class NetworkTrainer:
 
                             if args.save_state:
                                 if self.is_tp_enabled:
-                                    sw_e, sw_s, sw_dl = self._tp_next_cursor(epoch, step, num_batches_per_epoch, epoch_dl_gen_state)
+                                    sw_e, sw_s = self._tp_next_cursor(epoch, step, num_batches_per_epoch)
                                     train_utils.save_and_remove_state_stepwise(
                                         args,
                                         accelerator,
@@ -2599,13 +2576,11 @@ class NetworkTrainer:
 
                 if global_step >= args.max_train_steps:
                     stopped_by_max_steps = True
-                    r_epoch, r_skip, r_dl = self._tp_next_cursor(epoch, step, num_batches_per_epoch, epoch_dl_gen_state)
+                    r_epoch, r_skip = self._tp_next_cursor(epoch, step, num_batches_per_epoch)
                     break
 
             if not stopped_by_max_steps:
-                r_epoch = epoch + 1
-                r_skip = 0
-                r_dl = self._tp_dl_generator.get_state().clone() if self._tp_dl_generator is not None else None
+                r_epoch, r_skip = epoch + 1, 0
 
             self.on_epoch_end(args, accelerator, network, transformer, epoch + 1)
 
@@ -2615,7 +2590,6 @@ class NetworkTrainer:
 
             accelerator.wait_for_everyone()
 
-            # save model at the end of epoch if needed
             optimizer_eval_fn()
             if args.save_every_n_epochs is not None:
                 saving = (epoch + 1) % args.save_every_n_epochs == 0 and (epoch + 1) < num_train_epochs
@@ -2661,9 +2635,6 @@ class NetworkTrainer:
             if stopped_by_max_steps:
                 break
 
-            # end of epoch
-
-        # metadata["ss_epoch"] = str(num_train_epochs)
         metadata["ss_training_finished_at"] = str(time.time())
 
         if self.is_tp_enabled:
