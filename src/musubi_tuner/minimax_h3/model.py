@@ -729,6 +729,10 @@ def _mod_gate(
     output = residual.clone()
     for start, stop, row in segments:
         output[:, start:stop].add_(update[:, start:stop] * gate[row])
+    if not segments:
+        # SP: a rank whose chunk is all padding has no segments. Keep `update` in the autograd
+        # graph (zero gradient) so its backward collective still runs on every rank.
+        output = output + update.sum() * 0.0
     return output
 
 def _slice_modulation_segments(
