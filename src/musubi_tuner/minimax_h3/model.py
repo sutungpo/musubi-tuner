@@ -283,19 +283,18 @@ def classify_h3_transformer(
     if table_shape != (1025, 8):
         raise ValueError(f"Pruned MiniMax-H3 adaln_t_table must have shape [1025, 8], got {table_shape}")
     config = _published_pruned_h3_config()
-    if os.environ.get("MUSUBI_H3_TEST_ALLOW_PRUNED_LAYERS") == "1":
-        block_indices = sorted(
-            {int(key.split(".")[1]) for key in headers if key.startswith("blocks.") and key.split(".")[1].isdigit()}
+    block_indices = sorted(
+        {int(key.split(".")[1]) for key in headers if key.startswith("blocks.") and key.split(".")[1].isdigit()}
+    )
+    if not block_indices or block_indices != list(range(len(block_indices))):
+        raise ValueError(f"Pruned test MiniMax-H3 checkpoint must have contiguous blocks.0..N-1, got {block_indices}")
+    if len(block_indices) != config.num_layers:
+        logger.warning(
+            "MUSUBI_H3_TEST_ALLOW_PRUNED_LAYERS=1: overriding pruned MiniMax-H3 num_layers %d -> %d",
+            config.num_layers,
+            len(block_indices),
         )
-        if not block_indices or block_indices != list(range(len(block_indices))):
-            raise ValueError(f"Pruned test MiniMax-H3 checkpoint must have contiguous blocks.0..N-1, got {block_indices}")
-        if len(block_indices) != config.num_layers:
-            logger.warning(
-                "MUSUBI_H3_TEST_ALLOW_PRUNED_LAYERS=1: overriding pruned MiniMax-H3 num_layers %d -> %d",
-                config.num_layers,
-                len(block_indices),
-            )
-            config = replace(config, num_layers=len(block_indices))
+        config = replace(config, num_layers=len(block_indices))
     for index in range(config.num_layers):
         prefix = f"blocks.{index}.adaln_proj.linear"
         _require_pruned_adaln_header(headers, f"{prefix}.weight", (config.block_adaln_out_features, config.time_embed_dim))
@@ -720,19 +719,14 @@ def _mod_scale_shift(
     return hidden_states
 
 
-def _mod_gate(
-    residual: torch.Tensor,
-    update: torch.Tensor,
-    gate: torch.Tensor,
-    segments: tuple[tuple[int, int, int], ...],
-) -> torch.Tensor:
+def _mod_gate(residual, update, gate, segments):
+    if not segments:
+        # SP chunk that is entirely padding: use a dummy segment so the autograd graph
+        # (and checkpoint recompute order) is identical on every rank. Padded rows are discarded later.
+        segments = ((0, 1, 0),)
     output = residual.clone()
     for start, stop, row in segments:
         output[:, start:stop].add_(update[:, start:stop] * gate[row])
-    if not segments:
-        # SP: a rank whose chunk is all padding has no segments. Keep `update` in the autograd
-        # graph (zero gradient) so its backward collective still runs on every rank.
-        output = output + update.sum() * 0.0
     return output
 
 def _slice_modulation_segments(
