@@ -867,6 +867,15 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             raise ValueError("MiniMax-H3 --tp_size > 1 requires BF16/no mixed precision (GradScaler fp16 is not supported)")
         if args.sequence_parallel and args.tp_size <= 1:
             raise ValueError("MiniMax-H3 --sequence_parallel requires --tp_size > 1")
+        if args.tp_size > 1:
+            if args.seed is None:
+                raise ValueError("--seed is required with --tp_size > 1")
+            if args.scale_weight_norms:
+                raise ValueError("--scale_weight_norms is not supported with TP")
+            if args.compile:
+                raise ValueError("--compile is not supported with TP")
+            if "prodigy" in args.optimizer_type.lower() or "dadapt" in args.optimizer_type.lower():
+                raise ValueError("adaptive-scalar optimizers are not supported with TP")
 
     def convert_weight_keys(self, weights_sd: dict[str, torch.Tensor], network_module):
         # --base_weights: the de-distillation training adapters are published in the Diffusers key format
