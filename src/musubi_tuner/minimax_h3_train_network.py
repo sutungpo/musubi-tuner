@@ -876,6 +876,10 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                 raise ValueError("--compile is not supported with TP")
             if "prodigy" in args.optimizer_type.lower() or "dadapt" in args.optimizer_type.lower():
                 raise ValueError("adaptive-scalar optimizers are not supported with TP")
+            if args.network_dropout is not None:
+                raise ValueError("--network_dropout is not supported with --tp_size > 1")
+            if any(arg.split("=", 1)[0].strip() in {"rank_dropout", "module_dropout"} for arg in (args.network_args or ())):
+                raise ValueError("--network_args rank_dropout/module_dropout are not supported with --tp_size > 1")
 
     def convert_weight_keys(self, weights_sd: dict[str, torch.Tensor], network_module):
         # --base_weights: the de-distillation training adapters are published in the Diffusers key format
