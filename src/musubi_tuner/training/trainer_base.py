@@ -17,6 +17,7 @@ import sys
 import random
 import time
 import json
+import signal
 from dataclasses import dataclass, field
 from multiprocessing import Value
 from typing import Any, List, Optional
@@ -143,6 +144,14 @@ class DiTOutput:
     extra: dict = field(default_factory=dict)
 
 
+TRAINER_STATE_NAME = "trainer_state.pt"
+
+
+def _ignore_sigusr1_in_worker(worker_id: int) -> None:
+    # a scheduler may signal every process of the job; DataLoader workers must survive while the state is saved
+    signal.signal(signal.SIGUSR1, signal.SIG_IGN)
+
+
 class NetworkTrainer:
     # audio-capable architectures override this class attribute with their AudioSpec so that
     # dataset construction enables audio (class attribute because _build_dataset runs before
@@ -159,6 +168,11 @@ class NetworkTrainer:
         self._tp_dl_seed: Optional[int] = None
         self._tp_datasets = ()
         self._tp_resume_state: Optional[dict] = None
+        self._state_snapshot: Optional[dict] = None  # written to trainer_state.pt (non-TP)
+        self._max_training_seconds: Optional[float] = None
+        self._train_start_time = time.monotonic()
+        self._stop_signal_received = False
+        self._stop_on_signal = False
 
     # TODO 他のスクリプトと共通化する
     def generate_step_logs(
@@ -686,6 +700,33 @@ class NetworkTrainer:
             "rng_state": payload.get("rng_state"),
         }
         accelerator.wait_for_everyone()
+
+    def _should_stop(self, accelerator: Accelerator) -> bool:
+        """Collective. Must be called by every rank at the same optimizer step."""
+        if self._max_training_seconds is None and not self._stop_on_signal:
+            return False
+        stop = self._stop_signal_received
+        # only rank 0 reads the clock, so that ranks cannot disagree
+        if accelerator.is_main_process and self._max_training_seconds is not None:
+            stop = stop or time.monotonic() - self._train_start_time >= self._max_training_seconds
+        if dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1:
+            flag = torch.tensor([int(stop)], device=accelerator.device)
+            dist.all_reduce(flag, op=dist.ReduceOp.MAX)
+            stop = bool(flag.item())
+        return stop
+
+    def _load_trainer_state(self, input_dir: str) -> None:
+        path = os.path.join(input_dir, TRAINER_STATE_NAME)
+        if not os.path.isfile(path):
+            return
+        ts = torch.load(path, map_location="cpu", weights_only=False)
+        self._tp_dl_seed = int(ts["seed"])
+        for ds, seed in zip(self._tp_datasets, ts["dataset_seeds"]):
+            if seed is not None:
+                ds.seed = int(seed)
+        self.timestep_range_pool = list(ts["timestep_range_pool"])
+        self.load_extra_state_dict(ts["extra"])
+        self._tp_resume_state = dict(ts, rng_state=None)
 
     def _tp_next_cursor(self, epoch: int, step: int, num_batches: int):
         if step + 1 >= num_batches:
@@ -1805,6 +1846,18 @@ class NetworkTrainer:
     def _init_session(self, args):
         session_id = random.randint(0, 2**32)
         training_started_at = time.time()
+        self._train_start_time = time.monotonic()  # model loading counts toward the limit
+        if args.max_training_time is not None:
+            self._max_training_seconds = train_utils.parse_duration(args.max_training_time)
+        self._stop_on_signal = args.stop_on_sigusr1
+        if self._stop_on_signal:
+
+            def request_stop(signum, frame):
+                self._stop_signal_received = True
+
+            if not hasattr(signal, "SIGUSR1"):
+                raise ValueError("--stop_on_sigusr1 is not available on this OS")
+            signal.signal(signal.SIGUSR1, request_stop)
         # setup_logging(args, reset=True)
 
         if args.seed is None:
@@ -1995,16 +2048,18 @@ class NetworkTrainer:
         # num workers for data loader: if 0, persistent_workers is not available
         n_workers = min(args.max_data_loader_n_workers, os.cpu_count())  # cpu_count or max_data_loader_n_workers
 
-        dl_generator = torch.Generator().manual_seed(int(args.seed)) if self.is_tp_enabled else None
+        # reseeded every epoch, so that a resumed run sees the same batch order.
+        # The generator belongs to the sampler only; DataLoader workers do not draw from it.
+        dl_generator = torch.Generator().manual_seed(int(args.seed))
         self._tp_dl_generator = dl_generator
         train_dataloader = torch.utils.data.DataLoader(
             train_dataset_group,
             batch_size=1,
-            shuffle=True,
+            sampler=torch.utils.data.RandomSampler(train_dataset_group, generator=dl_generator),
             collate_fn=collator,
             num_workers=n_workers,
             persistent_workers=args.persistent_data_loader_workers,
-            generator=dl_generator,
+            worker_init_fn=_ignore_sigusr1_in_worker if args.stop_on_sigusr1 else None,
         )
 
         # calculate max_train_steps
@@ -2138,6 +2193,10 @@ class NetworkTrainer:
                 for i in reversed(remove_indices):
                     if len(weights) > i:
                         weights.pop(i)
+                if self._state_snapshot is not None:
+                    path = os.path.join(output_dir, TRAINER_STATE_NAME)
+                    torch.save(self._state_snapshot, path + ".tmp")
+                    os.replace(path + ".tmp", path)
                 # print(f"save model hook: {len(weights)} weights will be saved")
 
         def load_model_hook(models, input_dir):
@@ -2148,6 +2207,7 @@ class NetworkTrainer:
                     remove_indices.append(i)
             for i in reversed(remove_indices):
                 models.pop(i)
+            self._load_trainer_state(input_dir)
             # print(f"load model hook: {len(models)} models will be loaded")
 
         accelerator.register_save_state_pre_hook(save_model_hook)
@@ -2155,6 +2215,14 @@ class NetworkTrainer:
 
         # resume from local or huggingface. accelerator.step is set
         self.resume_from_local_or_hf_if_specified(accelerator, args)  # accelerator.load_state(args.resume)
+        if self._tp_resume_state is not None:
+            # load_state restored the RNG; re-apply it after the already-trained batches have been skipped
+            self._tp_resume_state["rng_state"] = {
+                "torch": torch.get_rng_state(),
+                "cuda": torch.cuda.get_rng_state() if torch.cuda.is_available() else None,
+                "python": random.getstate(),
+                "numpy": np.random.get_state(),
+            }
 
     def _run_training_loop(
         self,
@@ -2302,7 +2370,21 @@ class NetworkTrainer:
             pending_rng_state = self._tp_resume_state["rng_state"]
             loss_recorder.loss_list = self._tp_resume_state["loss_list"]
             loss_recorder.loss_total = self._tp_resume_state["loss_total"]
+            saved_layout = self._tp_resume_state.get("layout")
+            layout = (accelerator.num_processes, args.gradient_accumulation_steps, len(train_dataloader))
+            if saved_layout is not None and tuple(saved_layout) != layout:
+                raise ValueError(
+                    "cannot resume mid-run: (num_processes, gradient_accumulation_steps, batches_per_epoch) "
+                    f"was {tuple(saved_layout)}, now {layout}"
+                )
             self._tp_resume_state = None
+        elif args.resume and not self.is_tp_enabled:
+            if args.initial_step is None:
+                logger.warning(f"no {TRAINER_STATE_NAME} in the state; step count starts at 0 (see --initial_step)")
+            else:
+                global_step = args.initial_step
+                epoch_to_start, done = divmod(global_step, num_update_steps_per_epoch)
+                skip_batches = done * args.gradient_accumulation_steps
 
         progress_bar = tqdm(
             range(args.max_train_steps),
@@ -2407,6 +2489,51 @@ class NetworkTrainer:
         r_epoch, r_skip = epoch_to_start, skip_batches
         dl_seed = self._tp_dl_seed if self._tp_dl_seed is not None else int(args.seed)
 
+        def restore_rng(state):
+            if state.get("torch") is not None:
+                torch.set_rng_state(state["torch"])
+            if state.get("cuda") is not None and torch.cuda.is_available():
+                torch.cuda.set_rng_state(state["cuda"])
+            if state.get("python") is not None:
+                random.setstate(state["python"])
+            if state.get("numpy") is not None:
+                np.random.set_state(state["numpy"])
+
+        def save_state_to(state_dir):
+            # reads the current values of global_step, r_epoch, r_skip and last_sampled_step
+            if self.is_tp_enabled:
+                self._save_tp_state(
+                    state_dir,
+                    args,
+                    accelerator,
+                    network,
+                    optimizer,
+                    lr_scheduler,
+                    global_step=global_step,
+                    resume_epoch=r_epoch,
+                    resume_skip_batches=r_skip,
+                    loss_recorder=loss_recorder,
+                    last_sampled_step=last_sampled_step,
+                )
+                return
+            self._state_snapshot = {
+                "global_step": global_step,
+                "resume_epoch": r_epoch,
+                "resume_skip_batches": r_skip,
+                "seed": dl_seed,
+                "dataset_seeds": [getattr(ds, "seed", None) for ds in self._tp_datasets],
+                "loss_list": list(loss_recorder.loss_list),
+                "loss_total": float(loss_recorder.loss_total),
+                "timestep_range_pool": list(self.timestep_range_pool),
+                "last_sampled_step": last_sampled_step,
+                "extra": self.get_extra_state_dict(),
+                "layout": (accelerator.num_processes, args.gradient_accumulation_steps, num_batches_per_epoch),
+            }
+            accelerator.save_state(state_dir)
+
+        saved_step = None  # last step that has both a step-named state and LoRA
+        stopped_early = False
+
         for epoch in range(epoch_to_start, num_train_epochs):
             if global_step >= args.max_train_steps:
                 break
@@ -2424,18 +2551,17 @@ class NetworkTrainer:
             skip_batches = 0
             stopped_by_max_steps = False
 
+            # at an epoch boundary the state was saved before the DataLoader iterator was created,
+            # so restore it before creating the iterator; mid-epoch, restore it after skipping
+            if epoch_skip == 0 and pending_rng_state is not None:
+                restore_rng(pending_rng_state)
+                pending_rng_state = None
+
             for step, batch in enumerate(train_dataloader):
                 if step < epoch_skip:
                     continue
                 if pending_rng_state is not None:
-                    if pending_rng_state.get("torch") is not None:
-                        torch.set_rng_state(pending_rng_state["torch"])
-                    if pending_rng_state.get("cuda") is not None and torch.cuda.is_available():
-                        torch.cuda.set_rng_state(pending_rng_state["cuda"])
-                    if pending_rng_state.get("python") is not None:
-                        random.setstate(pending_rng_state["python"])
-                    if pending_rng_state.get("numpy") is not None:
-                        np.random.set_state(pending_rng_state["numpy"])
+                    restore_rng(pending_rng_state)
                     pending_rng_state = None
 
                 latents = batch["latents"]
@@ -2504,6 +2630,7 @@ class NetworkTrainer:
                 if accelerator.sync_gradients:
                     progress_bar.update(1)
                     global_step += 1
+                    r_epoch, r_skip = self._tp_next_cursor(epoch, step, num_batches_per_epoch)
 
                     should_sampling = should_sample_images(args, global_step, epoch=None)
                     should_saving = args.save_every_n_steps is not None and global_step % args.save_every_n_steps == 0
@@ -2523,28 +2650,10 @@ class NetworkTrainer:
                                 save_model(ckpt_name, accelerator.unwrap_model(network), global_step, epoch)
 
                             if args.save_state:
-                                if self.is_tp_enabled:
-                                    sw_e, sw_s = self._tp_next_cursor(epoch, step, num_batches_per_epoch)
-                                    train_utils.save_and_remove_state_stepwise(
-                                        args,
-                                        accelerator,
-                                        global_step,
-                                        save_state_fn=lambda d: self._save_tp_state(
-                                            d,
-                                            args,
-                                            accelerator,
-                                            network,
-                                            optimizer,
-                                            lr_scheduler,
-                                            global_step=global_step,
-                                            resume_epoch=sw_e,
-                                            resume_skip_batches=sw_s,
-                                            loss_recorder=loss_recorder,
-                                            last_sampled_step=last_sampled_step,
-                                        ),
-                                    )
-                                elif accelerator.is_main_process:
-                                    train_utils.save_and_remove_state_stepwise(args, accelerator, global_step)
+                                train_utils.save_and_remove_state_stepwise(
+                                    args, accelerator, global_step, save_state_fn=save_state_to
+                                )
+                                saved_step = global_step
 
                             if accelerator.is_main_process:
                                 remove_step_no = train_utils.get_remove_step_no(args, global_step)
@@ -2576,8 +2685,14 @@ class NetworkTrainer:
 
                 if global_step >= args.max_train_steps:
                     stopped_by_max_steps = True
-                    r_epoch, r_skip = self._tp_next_cursor(epoch, step, num_batches_per_epoch)
                     break
+
+                if accelerator.sync_gradients and self._should_stop(accelerator):
+                    stopped_early = True
+                    break
+
+            if stopped_early and r_skip != 0:
+                break  # mid-epoch: skip the epoch-end work
 
             if not stopped_by_max_steps:
                 r_epoch, r_skip = epoch + 1, 0
@@ -2606,33 +2721,13 @@ class NetworkTrainer:
                         remove_model(remove_ckpt_name)
 
                 if saving and args.save_state:
-                    if self.is_tp_enabled:
-                        train_utils.save_and_remove_state_on_epoch_end(
-                            args,
-                            accelerator,
-                            epoch + 1,
-                            save_state_fn=lambda d: self._save_tp_state(
-                                d,
-                                args,
-                                accelerator,
-                                network,
-                                optimizer,
-                                lr_scheduler,
-                                global_step=global_step,
-                                resume_epoch=r_epoch,
-                                resume_skip_batches=r_skip,
-                                loss_recorder=loss_recorder,
-                                last_sampled_step=last_sampled_step,
-                            ),
-                        )
-                    elif is_main_process:
-                        train_utils.save_and_remove_state_on_epoch_end(args, accelerator, epoch + 1)
+                    train_utils.save_and_remove_state_on_epoch_end(args, accelerator, epoch + 1, save_state_fn=save_state_to)
 
-            if should_sample_at_epoch_end(global_step, last_sampled_step):
+            if not stopped_early and should_sample_at_epoch_end(global_step, last_sampled_step):
                 _do_sample(epoch + 1, global_step)
             optimizer_train_fn()
 
-            if stopped_by_max_steps:
+            if stopped_by_max_steps or stopped_early:
                 break
 
         metadata["ss_training_finished_at"] = str(time.time())
@@ -2645,27 +2740,20 @@ class NetworkTrainer:
 
         optimizer_eval_fn()
 
+        if stopped_early:
+            # step-named outputs, so that an interrupted run does not look finished. Always saves state.
+            accelerator.print(f"\nstopping at step {global_step} (time limit or SIGUSR1)")
+            if saved_step != global_step:
+                train_utils.save_and_remove_state_stepwise(args, accelerator, global_step, save_state_fn=save_state_to)
+                if is_main_process:
+                    ckpt_name = train_utils.get_step_ckpt_name(args.output_name, global_step)
+                    save_model(ckpt_name, unwrapped_network_for_save, global_step, epoch + 1, force_sync_upload=True)
+            accelerator.wait_for_everyone()
+            accelerator.end_training()
+            return
+
         if args.save_state or args.save_state_on_train_end:
-            if self.is_tp_enabled:
-                train_utils.save_state_on_train_end(
-                    args,
-                    accelerator,
-                    save_state_fn=lambda d: self._save_tp_state(
-                        d,
-                        args,
-                        accelerator,
-                        network,
-                        optimizer,
-                        lr_scheduler,
-                        global_step=global_step,
-                        resume_epoch=r_epoch,
-                        resume_skip_batches=r_skip,
-                        loss_recorder=loss_recorder,
-                        last_sampled_step=last_sampled_step,
-                    ),
-                )
-            elif is_main_process:
-                train_utils.save_state_on_train_end(args, accelerator)
+            train_utils.save_state_on_train_end(args, accelerator, save_state_fn=save_state_to)
 
         accelerator.end_training()
 

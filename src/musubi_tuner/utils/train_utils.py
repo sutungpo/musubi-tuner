@@ -24,6 +24,14 @@ STEP_FILE_NAME = "{}-step{:08d}"
 STEP_DIFFUSERS_DIR_NAME = "{}-step{:08d}"
 
 
+def parse_duration(text: str) -> float:
+    """Converts DD:HH:MM:SS (leading fields optional) to seconds."""
+    parts = text.split(":")
+    if len(parts) > 4 or not all(p.strip().isdigit() for p in parts):
+        raise ValueError(f"invalid duration {text!r}, expected DD:HH:MM:SS")
+    return float(sum(int(p) * unit for p, unit in zip(reversed(parts), (1, 60, 3600, 86400))))
+
+
 def get_sanitized_config_or_none(args: argparse.Namespace):
     # if `--log_config` is enabled, return args for logging. if not, return None.
     # when `--log_config is enabled, filter out sensitive values from args
@@ -117,7 +125,7 @@ def get_remove_epoch_no(args: argparse.Namespace, epoch_no: int):
 
 
 def get_remove_step_no(args: argparse.Namespace, step_no: int):
-    if args.save_last_n_steps is None:
+    if args.save_last_n_steps is None or args.save_every_n_steps is None:
         return None
 
     # calculate the step number to remove from the last_n_steps and save_every_n_steps
@@ -193,7 +201,7 @@ def save_and_remove_state_stepwise(
             huggingface_utils.upload(args, state_dir, "/" + STEP_STATE_NAME.format(model_name, step_no))
 
         last_n_steps = args.save_last_n_steps_state if args.save_last_n_steps_state else args.save_last_n_steps
-        if last_n_steps is not None:
+        if last_n_steps is not None and args.save_every_n_steps is not None:
             # last_n_steps前のstep_noから、save_every_n_stepsの倍数のstep_noを計算して削除する
             remove_step_no = step_no - last_n_steps - 1
             remove_step_no = remove_step_no - (remove_step_no % args.save_every_n_steps)

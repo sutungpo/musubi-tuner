@@ -619,6 +619,21 @@ def _add_save_load_args(parser: argparse.ArgumentParser) -> None:
         default=None,
         help="base name of trained model file / 学習後のモデルの拡張子を除くファイル名",
     )
+    parser.add_argument(
+        "--max_training_time",
+        type=str,
+        default=None,
+        help="stop and save state after this wall-clock time, as DD:HH:MM:SS (leading fields may be omitted, e.g. 11:30:00)",
+    )
+    parser.add_argument(
+        "--stop_on_sigusr1", action="store_true", help="on SIGUSR1, stop after the current optimizer step and save state"
+    )
+    parser.add_argument(
+        "--initial_step",
+        type=int,
+        default=None,
+        help="optimizer step to continue from, only for resuming a non-TP state saved without trainer_state.pt",
+    )
     parser.add_argument("--resume", type=str, default=None, help="saved state to resume training / 学習再開するモデルのstate")
 
     parser.add_argument(
