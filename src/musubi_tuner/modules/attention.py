@@ -57,7 +57,7 @@ _T4_FP16_SDPA = os.environ.get("MUSUBI_T4_FP16_SDPA", "1") != "0"
 _SDPA_CHUNK = int(os.environ.get("MUSUBI_SDPA_CHUNK", "2048"))
 _FP16_LIMIT = 60000.0
 _pre_ampere_cache = {}
-_USE_TRITON_TURING = os.environ.get("MUSUBI_TRITON_TURING", "0") == "1"
+_USE_TRITON_TURING = os.environ.get("MUSUBI_TRITON_TURING", "1") == "1"
 _triton_mod = None
 _triton_failed = False
 

@@ -70,6 +70,18 @@ from musubi_tuner.modules.tp_utils import (
 logger = logging.getLogger(__name__)
 
 _ROTARY_CACHE_SIZE = 2
+_COMFY_KEY_PREFIX = "model.diffusion_model."
+
+
+def _strip_comfy_prefix_hook(key: str, tensor: torch.Tensor | None):
+    if not key.startswith(_COMFY_KEY_PREFIX):
+        return None, None
+    return [key.removeprefix(_COMFY_KEY_PREFIX)], None if tensor is None else [tensor]
+
+
+def _raw_safetensors_keys(file: str | Path) -> list[str]:
+    with MemoryEfficientSafeOpen(str(file)) as handle:
+        return list(handle.keys())
 
 
 @dataclass(frozen=True)
@@ -239,7 +251,7 @@ def _read_h3_tensor_headers(files: Sequence[str | Path]) -> dict[str, tuple]:
         checkpoint_path = str(Path(file).resolve())
         with MemoryEfficientSafeOpen(checkpoint_path) as handle:
             for raw_key in handle.keys():
-                key = canonicalize_convrot_int8_key(raw_key)
+                key = canonicalize_convrot_int8_key(raw_key.removeprefix(_COMFY_KEY_PREFIX))
                 if key in headers:
                     raise ValueError(f"Duplicate MiniMax-H3 tensor header {key!r} in {checkpoint_path}")
                 raw_header = handle.header[raw_key]
@@ -1401,6 +1413,9 @@ def _load_h3_transformer_convrot_int8(
         if device.type != "cpu":
             sd[key] = sd[key].to(device)
     # strict load keeps the R1 key verification: missing/unexpected keys raise
+    # these layers compute in FP32; upcast checkpoints that store them as BF16/F16 (no-op for FP32 files)
+    for name in ("video_patch_proj", "audio_patch_proj", "final_layer.video_out", "final_layer.audio_out"):
+        sd[f"{name}.weight"] = sd[f"{name}.weight"].to(torch.float32)
     model.load_state_dict(sd, strict=True, assign=True)
     model.eval()
     return model
@@ -1542,7 +1557,12 @@ def load_h3_transformer(
                 " time embedder retained)"
             )
     tp_hooks = build_tp_slice_hooks(resolved_tp_size, resolved_tp_rank)
-    weight_transform_hooks = _compose_weight_transform_hooks(prune_hooks, tp_hooks)
+    # ComfyUI-style key names: strip the prefix first so later hooks see native names
+    # (only for prefixed files, so native checkpoints keep their original loading path)
+    rename_hooks: WeightTransformHooks | None = None
+    if any(key.startswith(_COMFY_KEY_PREFIX) for file in files for key in _raw_safetensors_keys(file)):
+        rename_hooks = WeightTransformHooks(split_hook=_strip_comfy_prefix_hook)
+    weight_transform_hooks = _compose_weight_transform_hooks(rename_hooks, prune_hooks, tp_hooks)
     if lora_weights is not None and resolved_tp_size > 1:
         from musubi_tuner.networks.lora_minimax_h3 import slice_tp_lora_state_dict
 
