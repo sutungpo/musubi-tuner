@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import math
 import random
 from typing import Any, Optional, Tuple, TYPE_CHECKING
@@ -282,5 +283,12 @@ class BucketBatchManager:
             batch_tensor_data["timesteps"] = self.timestep_pool[idx][: end - start]  # use the pre-generated timesteps
         else:
             batch_tensor_data["timesteps"] = None
+
+        batch_tensor_data["latent_cache_names"] = [
+            os.path.basename(item_info.latent_cache_path) for item_info in bucket[start:end]
+        ]
+        batch_tensor_data["te_cache_names"] = [
+            os.path.basename(item_info.text_encoder_output_cache_path) for item_info in bucket[start:end]
+        ]
 
         return batch_tensor_data

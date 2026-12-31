@@ -2564,6 +2564,13 @@ class NetworkTrainer:
                     restore_rng(pending_rng_state)
                     pending_rng_state = None
 
+                if is_main_process:
+                    logger.info(
+                        f"[epoch {epoch + 1} step {global_step + 1}] "
+                        f"latent={batch.get('latent_cache_names')} "
+                        f"te={batch.get('te_cache_names')}"
+                    )
+                    
                 latents = batch["latents"]
                 if self.is_tp_enabled:
                     latents = latents.to(accelerator.device)
